@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/GoCodeAlone/workflow-compute/pkg/protocol"
@@ -248,6 +249,12 @@ func applyComputeChainInputMappings(workload *protocol.WorkloadSpec, mappings []
 	if workload.Kind != protocol.WorkloadProvider || workload.Provider == nil {
 		return errors.New("input_mappings require provider workload")
 	}
+	// Execute reuses the configured provider. Keep appends private, including
+	// spare capacity, and publish only after every mapping succeeds.
+	provider := *workload.Provider
+	provider.ArtifactRefs = slices.Clone(provider.ArtifactRefs)
+	provider.ContentInputs = slices.Clone(provider.ContentInputs)
+	provider.StreamInputs = slices.Clone(provider.StreamInputs)
 	for _, mapping := range mappings {
 		source, ok := outputs[mapping.FromStep]
 		if !ok {
@@ -263,23 +270,24 @@ func applyComputeChainInputMappings(workload *protocol.WorkloadSpec, mappings []
 			if err != nil {
 				return fmt.Errorf("%s: %w", mapping.To, err)
 			}
-			workload.Provider.ArtifactRefs = append(workload.Provider.ArtifactRefs, refs...)
+			provider.ArtifactRefs = append(provider.ArtifactRefs, refs...)
 		case "provider.content_inputs":
 			inputs, err := typedSliceFromAny[coreprotocol.ContentInputRef](value)
 			if err != nil {
 				return fmt.Errorf("%s: %w", mapping.To, err)
 			}
-			workload.Provider.ContentInputs = append(workload.Provider.ContentInputs, inputs...)
+			provider.ContentInputs = append(provider.ContentInputs, inputs...)
 		case "provider.stream_inputs":
 			inputs, err := typedSliceFromAny[coreprotocol.StreamInputRef](value)
 			if err != nil {
 				return fmt.Errorf("%s: %w", mapping.To, err)
 			}
-			workload.Provider.StreamInputs = append(workload.Provider.StreamInputs, inputs...)
+			provider.StreamInputs = append(provider.StreamInputs, inputs...)
 		default:
 			return fmt.Errorf("unsupported mapping destination %q", mapping.To)
 		}
 	}
+	workload.Provider = &provider
 	return nil
 }
 
