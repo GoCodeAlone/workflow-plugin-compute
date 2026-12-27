@@ -14,9 +14,83 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
+
+// exactYAMLSection deliberately accepts only the repository's fixed block-style
+// layout. The workflow's syntax is independently checked by actionlint; this
+// helper never interprets a different YAML scalar, alias, or indentation.
+func exactYAMLSection(text, header string, indent int) (string, error) {
+	lines := strings.Split(text, "\n")
+	start := -1
+	for i, line := range lines {
+		if line == header {
+			if start != -1 {
+				return "", fmt.Errorf("duplicate exact header %q", header)
+			}
+			start = i + 1
+		}
+	}
+	if start == -1 {
+		return "", fmt.Errorf("missing exact header %q", header)
+	}
+	end := start
+	for end < len(lines) {
+		line := lines[end]
+		if strings.TrimSpace(line) != "" && len(line)-len(strings.TrimLeft(line, " ")) <= indent {
+			break
+		}
+		end++
+	}
+	return strings.Join(lines[start:end], "\n"), nil
+}
+
+func exactReleaseShell(workflow, name string) (string, error) {
+	jobs, err := exactYAMLSection(workflow, "jobs:", 0)
+	if err != nil {
+		return "", err
+	}
+	release, err := exactYAMLSection(jobs, "  release:", 2)
+	if err != nil {
+		return "", err
+	}
+	steps, err := exactYAMLSection(release, "    steps:", 4)
+	if err != nil {
+		return "", err
+	}
+	step, err := exactYAMLSection(steps, "      - name: "+name, 6)
+	if err != nil {
+		return "", err
+	}
+	runKeys := 0
+	for _, line := range strings.Split(step, "\n") {
+		if strings.HasPrefix(line, "        run:") {
+			runKeys++
+		}
+	}
+	if runKeys != 1 {
+		return "", fmt.Errorf("expected exactly one run key in %q", name)
+	}
+	body, err := exactYAMLSection(step, "        run: |", 8)
+	if err != nil {
+		return "", err
+	}
+	var lines []string
+	for _, line := range strings.Split(body, "\n") {
+		if line == "" {
+			lines = append(lines, "")
+			continue
+		}
+		if !strings.HasPrefix(line, "          ") {
+			return "", fmt.Errorf("unexpected shell indentation in %q", name)
+		}
+		lines = append(lines, strings.TrimPrefix(line, "          "))
+	}
+	result := strings.TrimRight(strings.Join(lines, "\n"), "\n")
+	if strings.TrimSpace(result) == "" {
+		return "", fmt.Errorf("empty run block in %q", name)
+	}
+	return result + "\n", nil
+}
 
 func computeReleaseShell(t *testing.T, name string) string {
 	t.Helper()
@@ -24,27 +98,37 @@ func computeReleaseShell(t *testing.T, name string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var workflow struct {
-		Jobs map[string]struct {
-			Steps []struct {
-				Name string
-				Run  string
-			}
-		}
-	}
-	if err := yaml.Unmarshal(data, &workflow); err != nil {
+	body, err := exactReleaseShell(string(data), name)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var found []string
-	for _, step := range workflow.Jobs["release"].Steps {
-		if step.Name == name {
-			found = append(found, step.Run)
-		}
+	return body
+}
+
+func TestReleaseCustodyExactShellExtraction(t *testing.T) {
+	valid := "jobs:\n  release:\n    steps:\n      - name: Exact\n        run: |\n          echo first\n            echo nested\n      - name: Other\n        run: |\n          echo other\n  notify:\n    steps:\n      - name: Exact\n        run: |\n          echo wrong-job\n"
+	got, err := exactReleaseShell(valid, "Exact")
+	if err != nil || got != "echo first\n  echo nested\n" {
+		t.Fatalf("exact block: %q %v", got, err)
 	}
-	if len(found) != 1 || found[0] == "" {
-		t.Fatal("expected unique executable step", name)
+	for _, change := range []struct{ name, from, to string }{
+		{"wrong-job-only", "      - name: Exact", "      - name: Renamed"},
+		{"scalar-run", "        run: |", "        run: echo first"},
+		{"empty-run", "          echo first\n            echo nested\n", ""},
+		{"bad-indentation", "          echo first", "         echo first"},
+		{"duplicate-step", "      - name: Other", "      - name: Exact"},
+		{"duplicate-run", "          echo first", "          echo first\n        run: |\n          echo duplicate"},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			mutated := strings.Replace(valid, change.from, change.to, 1)
+			if mutated == valid {
+				t.Fatal("fixture failed to mutate")
+			}
+			if _, err := exactReleaseShell(mutated, "Exact"); err == nil {
+				t.Fatal("accepted nonexact or ambiguous run block")
+			}
+		})
 	}
-	return found[0]
 }
 
 const custodyRepo = "GoCodeAlone/workflow-plugin-compute"
@@ -70,11 +154,21 @@ func releaseCustodySteps(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cfg struct {
-		Release struct{ Draft bool }
+	cfg, err := exactYAMLSection(string(goreleaser), "release:", 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := yaml.Unmarshal(goreleaser, &cfg); err != nil || !cfg.Release.Draft {
-		t.Fatalf("GoReleaser must leave assets in draft before qualification: %v", err)
+	draftKeys := 0
+	for _, line := range strings.Split(cfg, "\n") {
+		if strings.HasPrefix(line, "  draft:") {
+			draftKeys++
+			if line != "  draft: true" {
+				t.Fatal("GoReleaser must leave assets in draft before qualification")
+			}
+		}
+	}
+	if draftKeys != 1 {
+		t.Fatal("missing or ambiguous GoReleaser draft setting")
 	}
 	for _, marker := range []string{
 		"release_id: ${{ steps.publish-custody.outputs.release_id }}",
