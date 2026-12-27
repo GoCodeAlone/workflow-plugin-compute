@@ -180,17 +180,11 @@ func (s *waitStep) Execute(ctx context.Context, _ map[string]any, _ map[string]m
 			return errorResult(fmt.Sprintf("task %q not found", s.config.TaskID)), nil
 		}
 
-		actionableStalls := s.config.actionableStalls(stalls)
-		if task.Status == protocol.TaskFailed || task.Status == protocol.TaskStalled || len(actionableStalls) > 0 {
-			output := taskOutput(task)
-			if len(actionableStalls) > 0 {
-				addStallOutput(output, actionableStalls[0])
-			}
-			output["error"] = taskWaitError(task, actionableStalls)
+		if output, err := taskWaitFailure(task, stalls, s.config.requireProof()); err != nil {
 			return &sdk.StepResult{StopPipeline: true, Output: output}, nil
 		}
 
-		if isTerminalTaskStatus(task.Status) {
+		if task.Status == protocol.TaskSucceeded {
 			proof, hasProof, err := client.findProof(waitCtx, task.ID)
 			if err != nil {
 				return errorResult(err.Error()), nil
@@ -220,24 +214,6 @@ func (s *waitStep) Execute(ctx context.Context, _ map[string]any, _ map[string]m
 
 func (c waitConfig) requireProof() bool {
 	return c.RequireProof == nil || *c.RequireProof
-}
-
-func (c waitConfig) actionableStalls(stalls []taskStall) []taskStall {
-	return actionableStalls(stalls, c.requireProof())
-}
-
-func actionableStalls(stalls []taskStall, requireProof bool) []taskStall {
-	if requireProof {
-		return stalls
-	}
-	actionable := make([]taskStall, 0, len(stalls))
-	for _, stall := range stalls {
-		if stall.Reason == "proof_missing" {
-			continue
-		}
-		actionable = append(actionable, stall)
-	}
-	return actionable
 }
 
 type mapConfig struct {
@@ -347,30 +323,22 @@ func (s *mapStep) mapSnapshot(ctx context.Context, client *computeClient, submit
 	}
 
 	outputs := make([]map[string]any, 0, len(submitted))
-	allTerminal := true
+	allSucceeded := true
 	for _, submittedTask := range submitted {
 		task, ok := tasksByID[submittedTask.ID]
 		if !ok {
 			outputs = append(outputs, taskOutput(submittedTask))
 			return outputs, false, fmt.Errorf("task %q not found", submittedTask.ID)
 		}
-		output := taskOutput(task)
-		actionableStalls := actionableStalls(stallsByTask[task.ID], s.config.requireProof())
-		if task.Status == protocol.TaskFailed || task.Status == protocol.TaskStalled || len(actionableStalls) > 0 {
-			if len(actionableStalls) > 0 {
-				addStallOutput(output, actionableStalls[0])
-			}
-			msg := taskWaitError(task, actionableStalls)
-			output["error"] = msg
-			outputs = append(outputs, output)
-			return outputs, false, errors.New(msg)
+		if output, err := taskWaitFailure(task, stallsByTask[task.ID], s.config.requireProof()); err != nil {
+			return append(outputs, output), false, err
 		}
-		if !isTerminalTaskStatus(task.Status) {
-			allTerminal = false
+		if task.Status != protocol.TaskSucceeded {
+			allSucceeded = false
 		}
-		outputs = append(outputs, output)
+		outputs = append(outputs, taskOutput(task))
 	}
-	if !allTerminal {
+	if !allSucceeded {
 		return outputs, false, nil
 	}
 
@@ -446,20 +414,27 @@ func addStallOutput(output map[string]any, stall taskStall) {
 	}
 }
 
-func taskWaitError(task protocol.Task, stalls []taskStall) string {
-	if len(stalls) > 0 {
-		return fmt.Sprintf("task %q stalled: %s", task.ID, stalls[0].Reason)
+func taskWaitFailure(task protocol.Task, stalls []taskStall, requireProof bool) (map[string]any, error) {
+	// Cancellation takes precedence over stale stall diagnostics and proof receipts.
+	if task.Status != protocol.TaskCanceled {
+		for _, stall := range stalls {
+			if !requireProof && stall.Reason == "proof_missing" {
+				continue
+			}
+			output := taskOutput(task)
+			addStallOutput(output, stall)
+			err := fmt.Errorf("task %q stalled: %s", task.ID, stall.Reason)
+			output["error"] = err.Error()
+			return output, err
+		}
+		if task.Status != protocol.TaskFailed && task.Status != protocol.TaskStalled {
+			return nil, nil
+		}
 	}
-	return fmt.Sprintf("task %q %s", task.ID, task.Status)
-}
-
-func isTerminalTaskStatus(status protocol.TaskStatus) bool {
-	switch status {
-	case protocol.TaskSucceeded, protocol.TaskFailed, protocol.TaskStalled:
-		return true
-	default:
-		return false
-	}
+	output := taskOutput(task)
+	err := fmt.Errorf("task %q %s", task.ID, task.Status)
+	output["error"] = err.Error()
+	return output, err
 }
 
 func durationOrDefault(raw string, fallback time.Duration) time.Duration {
