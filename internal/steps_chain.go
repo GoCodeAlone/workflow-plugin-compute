@@ -205,17 +205,11 @@ func (s *computeChainStep) waitForTask(ctx context.Context, client *computeClien
 		if !found {
 			return taskOutput(protocol.Task{ID: taskID}), fmt.Errorf("task %q not found", taskID)
 		}
-		output := taskOutput(task)
-		actionableStalls := actionableStalls(stalls, s.config.requireProof())
-		if task.Status == protocol.TaskFailed || task.Status == protocol.TaskStalled || len(actionableStalls) > 0 {
-			if len(actionableStalls) > 0 {
-				addStallOutput(output, actionableStalls[0])
-			}
-			msg := taskWaitError(task, actionableStalls)
-			output["error"] = msg
-			return output, errors.New(msg)
+		if output, err := taskWaitFailure(task, stalls, s.config.requireProof()); err != nil {
+			return output, err
 		}
-		if isTerminalTaskStatus(task.Status) {
+		output := taskOutput(task)
+		if task.Status == protocol.TaskSucceeded {
 			proof, hasProof, err := client.findProof(ctx, task.ID)
 			if err != nil {
 				return output, err
