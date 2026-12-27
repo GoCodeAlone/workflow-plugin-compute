@@ -399,6 +399,47 @@ func TestNativeReleaseHookContract(t *testing.T) {
 	}
 }
 
+// Keep the new policy credential use exactly the reviewed, read-only
+// operation. Counting token references alone cannot distinguish an
+// independently bounded policy GET from credential scope expansion.
+const tagPolicyReadStep = `      - name: Require immutable release policy (read only)
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          [[ "$GITHUB_REPOSITORY" == GoCodeAlone/workflow-plugin-compute ]]
+          if ! policy="$(gh api --method GET -H 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/immutable-releases" 2>/dev/null)" ||
+             ! jq -es 'length == 1 and .[0].enabled == true' <<< "$policy" >/dev/null 2>&1; then
+            echo 'Existing repository policy read unavailable or immutability disabled; qualification refused' >&2
+            exit 1
+          fi
+          echo 'Verified exact repository immutable-release policy using existing read authority'
+`
+
+func tagPolicyCredentialBoundary(s string) error {
+	const policyHeader = "      - name: Require immutable release policy (read only)\n"
+	const bindHeader = "      - name: Bind immutable source and inputs\n"
+	const acquireHeader = "      - name: Acquire pinned dependencies\n"
+	const executeHeader = "      - name: Execute tag qualification without credentials\n"
+	for _, header := range []string{policyHeader, bindHeader, acquireHeader, executeHeader} {
+		if strings.Count(s, header) != 1 {
+			return fmt.Errorf("tag credential boundary missing or ambiguous: %q", header)
+		}
+	}
+	policy, bind := strings.Index(s, policyHeader), strings.Index(s, bindHeader)
+	acquire, execute := strings.Index(s, acquireHeader), strings.Index(s, executeHeader)
+	if !(policy < bind && bind < acquire && acquire < execute) || s[policy:bind] != tagPolicyReadStep {
+		return fmt.Errorf("tag policy credential must be confined to the exact separate read-only GET")
+	}
+	const dependencyToken = "          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}\n"
+	if strings.Count(s, "secrets.") != 2 || strings.Count(s, "secrets.RELEASES_TOKEN") != 2 ||
+		strings.Count(s[acquire:execute], "secrets.RELEASES_TOKEN") != 1 ||
+		strings.Count(s[acquire:execute], dependencyToken) != 1 {
+		return fmt.Errorf("tag job changes policy/dependency credential scope")
+	}
+	return nil
+}
+
 func TestTagPRQualificationWorkflow(t *testing.T) {
 	b, err := os.ReadFile("../.github/workflows/tag-qualification.yml")
 	if err != nil {
@@ -415,8 +456,28 @@ func TestTagPRQualificationWorkflow(t *testing.T) {
 			t.Fatalf("tag job contains forbidden operation %s", forbidden)
 		}
 	}
-	if strings.Count(s, "secrets.RELEASES_TOKEN") != 1 {
-		t.Fatal("tag job changes dependency credential scope")
+	if err := tagPolicyCredentialBoundary(s); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, before, after string }{
+		{"policy-write", "gh api --method GET -H", "gh api --method PUT -H"},
+		{"policy-wrong-repository", "repos/$GITHUB_REPOSITORY/immutable-releases", "repos/other/repo/immutable-releases"},
+		{"policy-weakened", ".[0].enabled == true", ".[0].enabled != false"},
+		{"policy-extra-command", "          echo 'Verified exact repository immutable-release policy using existing read authority'\n", "          echo 'Verified exact repository immutable-release policy using existing read authority'\n          gh api --method GET repos/other/repo\n"},
+		{"policy-wrong-token", "          GH_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}", "          GH_TOKEN: ${{ secrets.OTHER_TOKEN || github.token }}"},
+		{"dependency-token-renamed", "          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}", "          GH_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}"},
+		{"execution-third-reference", "      - name: Execute tag qualification without credentials\n", "      - name: Execute tag qualification without credentials\n        env:\n          TOKEN: ${{ secrets.RELEASES_TOKEN }}\n"},
+		{"policy-removed", tagPolicyReadStep, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if strings.Count(s, tc.before) != 1 {
+				t.Fatal("credential boundary fixture target missing or ambiguous")
+			}
+			mutated := strings.Replace(s, tc.before, tc.after, 1)
+			if mutated == s || tagPolicyCredentialBoundary(mutated) == nil {
+				t.Fatal("accepted unsafe policy/dependency credential mutation")
+			}
+		})
 	}
 	a, z := strings.Index(s, "      - name: Acquire pinned dependencies"), strings.Index(s, "      - name: Execute tag qualification without credentials")
 	if a < 0 || z <= a {
