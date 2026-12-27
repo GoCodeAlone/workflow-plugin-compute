@@ -38,7 +38,7 @@ jobs:
       - name: Test
         env:
           GIT_TERMINAL_PROMPT: "0"
-        run: GOWORK=off go test -timeout 2m ./...
+        run: GOWORK=off go test -race -v -count=1 -timeout 2m ./...
       - name: Checkout workflow-compute for provider alignment
         uses: actions/checkout@v4
         with:
