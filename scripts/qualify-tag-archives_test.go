@@ -583,3 +583,69 @@ func TestNumericQualificationTag(t *testing.T) {
 		}
 	}
 }
+
+func TestTagCleanupPhaseWire(t *testing.T) {
+	good := `{"schema":1,"scope":"native-hook-diagnostic","primary_phase":"none","verifier_result":"exited","joined":true,"exit":0,"cleanup":"failed","cleanup_phase":"privacy","cleanup_reason":"mismatch","tmpdir_bytes":30}`
+	for _, tc := range []struct{ name, from, to, want string }{
+		{"valid", "", "", `"observation":"refused"`},
+		{"valid-remove-permission", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"remove","cleanup_reason":"permission-denied"`, `"observation":"refused"`},
+		{"unknown-phase", "privacy", "inert-private-phase", `"observation":"unusable"`},
+		{"unknown-reason", "mismatch", "inert-private-reason", `"observation":"unusable"`},
+		{"missing-phase", `,"cleanup_phase":"privacy"`, "", `"observation":"unusable"`},
+		{"missing-reason", `,"cleanup_reason":"mismatch"`, "", `"observation":"unusable"`},
+		{"wrong-pair", "mismatch", "permission-denied", `"observation":"unusable"`},
+		{"wrong-cleanup", `"cleanup":"failed"`, `"cleanup":"removed"`, `"observation":"unusable"`},
+		{"duplicate", `"cleanup_phase":"privacy"`, `"cleanup_phase":"privacy","cleanup_phase":"privacy"`, `"observation":"unusable"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := good
+			if tc.from != "" {
+				wire = strings.Replace(good, tc.from, tc.to, 1)
+			}
+			dir := t.TempDir()
+			if e := os.Chmod(dir, 0700); e != nil {
+				t.Fatal(e)
+			}
+			receipt := filepath.Join(dir, "native.json")
+			if e := os.WriteFile(receipt+".status", []byte(wire), 0600); e != nil {
+				t.Fatal(e)
+			}
+			_, e := runTagChild(t.TempDir(), []string{"PATH=/usr/bin:/bin", "NATIVE_CHECK_RECEIPT=" + receipt}, []string{"/bin/sh", "-c", "exit 1"})
+			if e == nil || !strings.Contains(e.Error(), tc.want) || strings.Contains(e.Error(), "private") || strings.Contains(e.Error(), dir) {
+				t.Fatal("strict cleanup diagnostic consumer accepted malformed facts or disclosed input")
+			}
+		})
+	}
+}
+
+func TestTagCleanupPhaseProducerCrossing(t *testing.T) {
+	argv := []string{filepath.Join(runtime.GOROOT(), "bin/go"), "test", "-v", "-count=1", "-p=1", "-timeout=30s", "-run", "^TestNativeCleanupPhaseProducer$", "check-native-release.go", "check-native-release_test.go"}
+	b, e := runTagChild(".", os.Environ(), argv)
+	if e != nil {
+		t.Fatal("actual cleanup phase producer fixture failed")
+	}
+	var wire string
+	for _, line := range strings.Split(string(b), "\n") {
+		if _, v, ok := strings.Cut(line, "NATIVE_CLEANUP_PHASE_FIXTURE:"); ok {
+			if wire != "" {
+				t.Fatal("ambiguous cleanup phase fixture")
+			}
+			wire = v
+		}
+	}
+	if wire == "" {
+		t.Fatal("actual cleanup phase producer not observed")
+	}
+	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	receipt := filepath.Join(dir, "native.json")
+	if e := os.WriteFile(receipt+".status", []byte(wire), 0600); e != nil {
+		t.Fatal(e)
+	}
+	_, e = runTagChild(t.TempDir(), []string{"PATH=/usr/bin:/bin", "NATIVE_CHECK_RECEIPT=" + receipt}, []string{"/bin/sh", "-c", "exit 1"})
+	if e == nil || !strings.Contains(e.Error(), `"observation":"refused"`) || !strings.Contains(e.Error(), `"cleanup_phase":"privacy"`) || !strings.Contains(e.Error(), `"cleanup_reason":"mismatch"`) {
+		t.Fatal("actual cleanup phase did not cross strict consumer")
+	}
+}

@@ -61,6 +61,8 @@ type nativeFailureDiagnostic struct {
 	Joined         bool   `json:"joined"`
 	Exit           *int   `json:"exit,omitempty"`
 	Cleanup        string `json:"cleanup"`
+	CleanupPhase   string `json:"cleanup_phase,omitempty"`
+	CleanupReason  string `json:"cleanup_reason,omitempty"`
 	TmpBytes       *int   `json:"tmpdir_bytes,omitempty"`
 	ReasonHint     string `json:"reason_hint,omitempty"`
 	SocketBytes    *int   `json:"socket_path_bytes,omitempty"`
@@ -281,6 +283,7 @@ func checkNativeRelease(root string, args []string, opt nativeCheckOptions) (res
 		}
 		if e := cleanupErr; e != nil {
 			diagnostic.Cleanup = "failed"
+			diagnostic.CleanupPhase, diagnostic.CleanupReason = nativeCleanupFacts(e)
 			err = errors.Join(err, fmt.Errorf("owned verifier cleanup failed: %w", e))
 			result = ""
 		}
@@ -575,30 +578,87 @@ func newNativeWorkspaceAt(base string, entropy io.Reader) (workspace *nativeWork
 	return nil, errors.New("native workspace collision budget exhausted")
 }
 
+// Native cleanup failures retain the original local error while the wire
+// carries only a fixed phase and a closed errno/semantic category.
+type nativeCleanupFailure struct {
+	phase, reason string
+	cause         error
+}
+
+func (e *nativeCleanupFailure) Error() string { return e.cause.Error() }
+func (e *nativeCleanupFailure) Unwrap() error { return e.cause }
+
+func nativeCleanupReason(err error) string {
+	switch {
+	case err == nil:
+		return "mismatch"
+	case errors.Is(err, syscall.EACCES):
+		return "permission-denied"
+	case errors.Is(err, syscall.EPERM):
+		return "operation-not-permitted"
+	case errors.Is(err, os.ErrNotExist):
+		return "not-found"
+	case errors.Is(err, syscall.ENOTEMPTY):
+		return "not-empty"
+	case errors.Is(err, syscall.EBUSY):
+		return "busy"
+	case errors.Is(err, syscall.EIO):
+		return "io"
+	case errors.Is(err, os.ErrClosed):
+		return "closed"
+	case errors.Is(err, os.ErrInvalid):
+		return "invalid"
+	default:
+		return "other"
+	}
+}
+
+func nativeCleanupFacts(err error) (string, string) {
+	var failure *nativeCleanupFailure
+	if errors.As(err, &failure) {
+		return failure.phase, failure.reason
+	}
+	// Only a synthetic post-cleanup test seam or an unforeseen error lacks
+	// the concrete workspace phase. Never classify arbitrary error strings.
+	return "unclassified", nativeCleanupReason(err)
+}
+
+func nativeCleanupAt(phase string, observed, cause error) error {
+	return &nativeCleanupFailure{phase: phase, reason: nativeCleanupReason(observed), cause: cause}
+}
+
 func (w *nativeWorkspace) cleanup() (err error) {
 	if w.closed {
 		return w.cleanupErr
 	}
 	w.closed = true
-	defer func() { err = errors.Join(err, w.parent.Close()); w.cleanupErr = err }()
+	defer func() {
+		if closeErr := w.parent.Close(); closeErr != nil {
+			err = errors.Join(err, nativeCleanupAt("close", closeErr, closeErr))
+		}
+		w.cleanupErr = err
+	}()
 	current, e := w.parent.Lstat(w.name)
 	if e != nil || !os.SameFile(w.identity, current) {
-		return errors.New("native workspace identity changed; cleanup refused, residue retained")
+		return nativeCleanupAt("identity", e, errors.New("native workspace identity changed; cleanup refused, residue retained"))
 	}
 	owner, e := nativeDirectoryOwner(current)
 	if e != nil || owner != os.Geteuid() {
-		return errors.New("native workspace owner changed; cleanup refused, residue retained")
+		return nativeCleanupAt("owner", e, errors.New("native workspace owner changed; cleanup refused, residue retained"))
 	}
 	byPath, e := os.Lstat(w.path)
 	if e != nil || !os.SameFile(current, byPath) {
-		return errors.New("native workspace path changed; cleanup refused, residue retained")
+		return nativeCleanupAt("path", e, errors.New("native workspace path changed; cleanup refused, residue retained"))
 	}
 	privacyErr := nativePrivateDirectory(current, os.Geteuid())
 	if e = w.parent.RemoveAll(w.name); e != nil {
-		return errors.Join(privacyErr, fmt.Errorf("native owned removal failed: %w", e))
+		return nativeCleanupAt("remove", e, errors.Join(privacyErr, fmt.Errorf("native owned removal failed: %w", e)))
 	}
 	if _, e = w.parent.Lstat(w.name); !os.IsNotExist(e) {
-		return errors.Join(privacyErr, errors.New("native workspace remains after cleanup"))
+		return nativeCleanupAt("remaining", e, errors.Join(privacyErr, errors.New("native workspace remains after cleanup")))
 	}
-	return privacyErr
+	if privacyErr != nil {
+		return nativeCleanupAt("privacy", nil, privacyErr)
+	}
+	return nil
 }

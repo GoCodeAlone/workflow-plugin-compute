@@ -51,8 +51,8 @@ jobs:
           64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
           4bab12314beb126e5733dcb147d54b2b11d90eba81aa1ccea4c2463f2e943fd3  scripts/check-release-archives.go
           15273f58d0def15a4e1f3f67c5eeaa774c73a737e45d2fa9e34ad0e551991b49  scripts/check-release-archives_test.go
-          83c9c3f02e603e3ef0a9b3318a8be43d9e09483b943137e8169ca12551e3476f  scripts/check-native-release.go
-          a942283a5cd2fad447507261aecfefe45fe9c7e97c75284e0664d18ba5edf472  scripts/check-native-release_test.go
+          12a32d8c317c06663837cfeb450550e7752280beb2dd258256783acc6b476bfe  scripts/check-native-release.go
+          ae98743df45294157fe022493272d87fe181f4b5974198495ea43affc3e2139a  scripts/check-native-release_test.go
           INPUTS
           test "$(go version)" = 'go version go1.27.4 linux/amd64'
           ENGINE_BIN="$(command -v goreleaser)"
@@ -120,8 +120,8 @@ jobs:
           64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
           4bab12314beb126e5733dcb147d54b2b11d90eba81aa1ccea4c2463f2e943fd3  scripts/check-release-archives.go
           15273f58d0def15a4e1f3f67c5eeaa774c73a737e45d2fa9e34ad0e551991b49  scripts/check-release-archives_test.go
-          83c9c3f02e603e3ef0a9b3318a8be43d9e09483b943137e8169ca12551e3476f  scripts/check-native-release.go
-          a942283a5cd2fad447507261aecfefe45fe9c7e97c75284e0664d18ba5edf472  scripts/check-native-release_test.go
+          12a32d8c317c06663837cfeb450550e7752280beb2dd258256783acc6b476bfe  scripts/check-native-release.go
+          ae98743df45294157fe022493272d87fe181f4b5974198495ea43affc3e2139a  scripts/check-native-release_test.go
           INPUTS
           home="$(mktemp -d "$OWNED_ROOT/package-home.XXXXXXXX")"
           tmp="$(mktemp -d "$OWNED_ROOT/package-tmp.XXXXXXXX")"

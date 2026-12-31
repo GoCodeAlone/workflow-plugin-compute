@@ -509,6 +509,13 @@ func TestNativeFailureDiagnostics(t *testing.T) {
 			if d["schema"] != float64(1) || d["scope"] != "native-hook-diagnostic" || d["primary_phase"] != primary || d["cleanup"] != cleanup || d["joined"] != joined {
 				t.Fatalf("incorrect fixed diagnostic facts: %s", b)
 			}
+			if cleanup == "failed" {
+				if d["cleanup_phase"] != "unclassified" || d["cleanup_reason"] != "other" {
+					t.Fatal("synthetic cleanup failure did not emit closed unclassified phase and reason")
+				}
+			} else if d["cleanup_phase"] != nil || d["cleanup_reason"] != nil {
+				t.Fatal("cleanup facts produced without failure")
+			}
 			if joined {
 				var exited *exec.ExitError
 				if !errors.As(e, &exited) || exited.ExitCode() != 7 {
@@ -923,6 +930,9 @@ func TestNativeWorkspaceIdentityMismatchRefusal(t *testing.T) {
 	if e = w.cleanup(); e == nil {
 		t.Fatal("changed native identity was removed")
 	}
+	if phase, reason := nativeCleanupFacts(e); phase != "identity" || reason != "mismatch" {
+		t.Fatal("identity refusal cleanup phase or reason changed")
+	}
 	b, e := os.ReadFile(filepath.Join(w.path, "keep"))
 	if e != nil || string(b) != "replacement fixture" {
 		t.Fatal("cleanup touched replacement fixture")
@@ -960,4 +970,81 @@ func TestNativeWorkspacePartialInitializationCleanup(t *testing.T) {
 	if _, e := os.Lstat(owned); !os.IsNotExist(e) {
 		t.Fatal("partial initialization left owned directory")
 	}
+}
+
+func TestNativeCleanupFacts(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, "mismatch"},
+		{syscall.EACCES, "permission-denied"},
+		{syscall.EPERM, "operation-not-permitted"},
+		{syscall.ENOENT, "not-found"},
+		{syscall.ENOTEMPTY, "not-empty"},
+		{syscall.EBUSY, "busy"},
+		{syscall.EIO, "io"},
+		{os.ErrClosed, "closed"},
+		{os.ErrInvalid, "invalid"},
+		{errors.New("inert private text"), "other"},
+	} {
+		if reason := nativeCleanupReason(tc.err); reason != tc.want {
+			t.Errorf("cleanup errno category: got %q, want %q", reason, tc.want)
+		}
+	}
+	raw := &os.PathError{Op: "unlinkat", Path: "/inert-private-path", Err: syscall.EACCES}
+	err := errors.Join(nativeCleanupAt("remove", raw, raw), nativeCleanupAt("close", os.ErrClosed, os.ErrClosed))
+	phase, reason := nativeCleanupFacts(err)
+	if phase != "remove" || reason != "permission-denied" || !errors.Is(err, syscall.EACCES) || !errors.Is(err, os.ErrClosed) {
+		t.Fatal("cleanup classification lost primary phase or original joined error identities")
+	}
+}
+
+// Actual workspace cleanup, with the same finite process join as production.
+// A matched private test parent isolates this from the host /tmp policy.
+func TestNativeCleanupPhaseProducer(t *testing.T) {
+	root, args, opt := nativeFixture(t)
+	parent := nativeOwnedTestParent(t)
+	receiptParent := t.TempDir()
+	if e := os.Chmod(receiptParent, 0700); e != nil {
+		t.Fatal(e)
+	}
+	opt.receipt = filepath.Join(receiptParent, "native.json")
+	if e := os.WriteFile(opt.tool, []byte("#!/bin/sh\nexit 0\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	opt.digest, _ = nativeDigest(opt.tool, 160<<20, true)
+	var owned string
+	opt.workspace = func() (*nativeWorkspace, error) {
+		w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+		if e == nil {
+			owned = w.path
+		}
+		return w, e
+	}
+	opt.run = func(c *exec.Cmd) error {
+		if e := c.Run(); e != nil {
+			return e
+		}
+		return os.Chmod(owned, 0750)
+	}
+	result, e := checkNativeRelease(root, args, opt)
+	if e == nil || result != "" || owned == "" {
+		t.Fatal("changed workspace privacy did not refuse a successful verifier")
+	}
+	if _, e := os.Lstat(owned); !os.IsNotExist(e) {
+		t.Fatal("exact owned workspace not removed")
+	}
+	if _, e := os.Lstat(opt.receipt); !os.IsNotExist(e) {
+		t.Fatal("cleanup failure minted an accepted receipt")
+	}
+	b, e := os.ReadFile(opt.receipt + ".status")
+	if e != nil {
+		t.Fatal(e)
+	}
+	var d nativeFailureDiagnostic
+	if json.Unmarshal(b, &d) != nil || d.PrimaryPhase != "none" || d.VerifierResult != "exited" || !d.Joined || d.Exit == nil || *d.Exit != 0 || d.Cleanup != "failed" || d.CleanupPhase != "privacy" || d.CleanupReason != "mismatch" || bytes.Contains(b, []byte(owned)) {
+		t.Fatal("actual closed cleanup diagnostic missing or leaked path")
+	}
+	t.Logf("NATIVE_CLEANUP_PHASE_FIXTURE:%s", b)
 }

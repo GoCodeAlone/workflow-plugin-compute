@@ -97,6 +97,8 @@ type tagNativeStatus struct {
 	Joined         bool   `json:"joined"`
 	Exit           *int   `json:"exit,omitempty"`
 	Cleanup        string `json:"cleanup"`
+	CleanupPhase   string `json:"cleanup_phase,omitempty"`
+	CleanupReason  string `json:"cleanup_reason,omitempty"`
 	TmpBytes       *int   `json:"tmpdir_bytes,omitempty"`
 	ReasonHint     string `json:"reason_hint,omitempty"`
 	SocketBytes    *int   `json:"socket_path_bytes,omitempty"`
@@ -166,6 +168,17 @@ func tagNativeDiagnostic(source string, env []string) string {
 	phases := map[string]bool{"none": true, "artifact": true, "tool": true, "manifest": true, "receipt-destination": true, "workspace": true, "verifier": true, "postcheck": true, "receipt": true}
 	cleanups := map[string]bool{"not-created": true, "removed": true, "failed": true}
 	if d.Schema != 1 || d.Scope != "native-hook-diagnostic" || !phases[d.PrimaryPhase] || !cleanups[d.Cleanup] || (d.PrimaryPhase == "none" && d.Cleanup != "failed") {
+		return unusable
+	}
+	if d.Cleanup == "failed" {
+		cleanupPhases := map[string]bool{"identity": true, "owner": true, "path": true, "privacy": true, "remove": true, "remaining": true, "close": true, "unclassified": true}
+		cleanupReasons := map[string]bool{"mismatch": true, "permission-denied": true, "operation-not-permitted": true, "not-found": true, "not-empty": true, "busy": true, "io": true, "closed": true, "invalid": true, "other": true}
+		if !cleanupPhases[d.CleanupPhase] || !cleanupReasons[d.CleanupReason] ||
+			(d.CleanupPhase == "privacy" && d.CleanupReason != "mismatch") ||
+			((d.CleanupPhase == "remove" || d.CleanupPhase == "close" || d.CleanupPhase == "unclassified") && d.CleanupReason == "mismatch") {
+			return unusable
+		}
+	} else if d.CleanupPhase != "" || d.CleanupReason != "" {
 		return unusable
 	}
 	if d.TmpBytes != nil && (*d.TmpBytes <= 0 || *d.TmpBytes > 4096) {
