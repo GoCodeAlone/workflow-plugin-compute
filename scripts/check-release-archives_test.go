@@ -24,6 +24,43 @@ import (
 	"time"
 )
 
+const publicAcquireHeader = "      - name: Acquire pinned public dependencies without credentials\n"
+
+func publicDependencyAcquisitionContract(acquire, execute string) bool {
+	for _, required := range []string{
+		"env -i PATH=", "GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GOAUTH=off",
+		"GOPACKAGESDRIVER=off", "CGO_ENABLED=0", "GOFLAGS='-p=1 -mod=readonly'",
+		"GOPRIVATE= GONOPROXY= GONOSUMDB= GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOVCS='*:off'",
+		"GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0",
+		"for check in tidy modules packages; do",
+		"tidy) read_deps mod tidy -diff ;;",
+		"modules) read_deps list -m -json all ;;",
+		"packages) read_deps list -deps -test ./... ;;",
+		"exit \"$status\"", "printf 'verified\\n' > \"$OWNED_ROOT/public-closure-verified\"",
+	} {
+		if strings.Count(acquire, required) != 1 {
+			return false
+		}
+	}
+	for _, singleton := range []string{
+		"GOTOOLCHAIN=", "GOAUTH=", "GOENV=", "GOWORK=", "GOFLAGS=",
+		"GOPRIVATE=", "GONOPROXY=", "GONOSUMDB=", "GOPROXY=", "GOSUMDB=", "GOVCS=",
+	} {
+		if strings.Count(acquire, singleton) != 1 {
+			return false
+		}
+	}
+	for _, forbidden := range []string{
+		"go run", "go test", "go generate", "goreleaser ", "scripts/", "wfctl ", "bash -c",
+		"secrets.", "github.token", "RELEASES_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "git config",
+	} {
+		if strings.Contains(acquire, forbidden) {
+			return false
+		}
+	}
+	return strings.Count(execute, `test -f "$OWNED_ROOT/public-closure-verified"`) == 1
+}
+
 func workflowContract(b string) bool {
 	for _, required := range []string{
 		"  pull_request:\n", "    branches: [main, master]", "  contents: read\n",
@@ -50,21 +87,12 @@ func workflowContract(b string) bool {
 			return false
 		}
 	}
-	if strings.Count(b, "secrets.RELEASES_TOKEN") != 1 {
+	if strings.Contains(b, "secrets.") || strings.Contains(b, "github.token") || strings.Count(b, publicAcquireHeader) != 1 {
 		return false
 	}
-	a := strings.Index(b, "      - name: Acquire pinned dependencies")
+	a := strings.Index(b, publicAcquireHeader)
 	z := strings.Index(b, "      - name: Qualify archives without credentials")
-	if a < 0 || z <= a {
-		return false
-	}
-	acquire := b[a:z]
-	for _, forbidden := range []string{"go run", "go test", "go generate", "goreleaser ", "scripts/", "wfctl ", "bash -c"} {
-		if strings.Contains(acquire, forbidden) {
-			return false
-		}
-	}
-	return strings.Contains(acquire, "CGO_ENABLED=0") && strings.Contains(acquire, "GOPACKAGESDRIVER=off") && strings.Contains(acquire, "mod tidy -diff")
+	return a >= 0 && z > a && publicDependencyAcquisitionContract(b[a:z], b[z:])
 }
 
 func TestArchiveWorkflow(t *testing.T) {
@@ -125,6 +153,10 @@ func TestArchiveWorkflowRefusals(t *testing.T) {
 		{"old-engine-guard", "v?2[.]20[.]3", "v?2[.]16[.]0"},
 		{"mutable-action", "actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16", "actions/setup-go@v6"},
 		{"code-during-acquisition", "mod tidy -diff", "run ./script.go"},
+		{"private-acquisition-token", publicAcquireHeader, publicAcquireHeader + "        env:\n          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}\n"},
+		{"public-proxy-direct-fallback", "GOPROXY=https://proxy.golang.org", "GOPROXY=https://proxy.golang.org,direct"},
+		{"public-auth-enabled", "GOAUTH=off", "GOAUTH=netrc"},
+		{"public-closure-unverified", `test -f "$OWNED_ROOT/public-closure-verified"`, "true"},
 		{"unrestricted-vcs", "GOVCS='*:off'", "GOVCS='*:all'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -419,7 +451,7 @@ const tagPolicyReadStep = `      - name: Require immutable release policy (read 
 func tagPolicyCredentialBoundary(s string) error {
 	const policyHeader = "      - name: Require immutable release policy (read only)\n"
 	const bindHeader = "      - name: Bind immutable source and inputs\n"
-	const acquireHeader = "      - name: Acquire pinned dependencies\n"
+	const acquireHeader = publicAcquireHeader
 	const executeHeader = "      - name: Execute tag qualification without credentials\n"
 	for _, header := range []string{policyHeader, bindHeader, acquireHeader, executeHeader} {
 		if strings.Count(s, header) != 1 {
@@ -431,11 +463,9 @@ func tagPolicyCredentialBoundary(s string) error {
 	if !(policy < bind && bind < acquire && acquire < execute) || s[policy:bind] != tagPolicyReadStep {
 		return fmt.Errorf("tag policy credential must be confined to the exact separate read-only GET")
 	}
-	const dependencyToken = "          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}\n"
-	if strings.Count(s, "secrets.") != 2 || strings.Count(s, "secrets.RELEASES_TOKEN") != 2 ||
-		strings.Count(s[acquire:execute], "secrets.RELEASES_TOKEN") != 1 ||
-		strings.Count(s[acquire:execute], dependencyToken) != 1 {
-		return fmt.Errorf("tag job changes policy/dependency credential scope")
+	if strings.Count(s, "secrets.") != 1 || strings.Count(s, "secrets.RELEASES_TOKEN") != 1 ||
+		strings.Count(s, "github.token") != 1 || !publicDependencyAcquisitionContract(s[acquire:execute], s[execute:]) {
+		return fmt.Errorf("tag job changes policy or anonymous dependency boundary")
 	}
 	return nil
 }
@@ -446,7 +476,7 @@ func TestTagPRQualificationWorkflow(t *testing.T) {
 		t.Fatalf("read-only tag qualification execution path missing: %v", err)
 	}
 	s := string(b)
-	for _, required := range []string{"  pull_request:", "  contents: read", "persist-credentials: false", "cache: false", "github.event.pull_request.head.repo.full_name == github.repository", "qualify-tag-archives.go", "Acquire pinned dependencies", "env -i", "GOTOOLCHAIN=local", "GOAUTH=off", "GOPROXY=off", "GOVCS='*:off'", "install-release-engine.sh", "0d41f3050b535e2bc7c1d6a5537ab2a60938e0b49c4c4f12ece1be883762dfc8"} {
+	for _, required := range []string{"  pull_request:", "  contents: read", "persist-credentials: false", "cache: false", "github.event.pull_request.head.repo.full_name == github.repository", "qualify-tag-archives.go", "Acquire pinned public dependencies without credentials", "env -i", "GOTOOLCHAIN=local", "GOAUTH=off", "GOPROXY=off", "GOVCS='*:off'", "install-release-engine.sh", "0d41f3050b535e2bc7c1d6a5537ab2a60938e0b49c4c4f12ece1be883762dfc8"} {
 		if !strings.Contains(s, required) {
 			t.Fatalf("tag job contract missing %s", required)
 		}
@@ -465,7 +495,10 @@ func TestTagPRQualificationWorkflow(t *testing.T) {
 		{"policy-weakened", ".[0].enabled == true", ".[0].enabled != false"},
 		{"policy-extra-command", "          echo 'Verified exact repository immutable-release policy using existing read authority'\n", "          echo 'Verified exact repository immutable-release policy using existing read authority'\n          gh api --method GET repos/other/repo\n"},
 		{"policy-wrong-token", "          GH_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}", "          GH_TOKEN: ${{ secrets.OTHER_TOKEN || github.token }}"},
-		{"dependency-token-renamed", "          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}", "          GH_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}"},
+		{"dependency-token-injected", publicAcquireHeader, publicAcquireHeader + "        env:\n          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}\n"},
+		{"dependency-github-token-injected", publicAcquireHeader, publicAcquireHeader + "        env:\n          GH_TOKEN: ${{ github.token }}\n"},
+		{"dependency-direct-fallback", "GOPROXY=https://proxy.golang.org", "GOPROXY=https://proxy.golang.org,direct"},
+		{"dependency-closure-unverified", `test -f "$OWNED_ROOT/public-closure-verified"`, "true"},
 		{"execution-third-reference", "      - name: Execute tag qualification without credentials\n", "      - name: Execute tag qualification without credentials\n        env:\n          TOKEN: ${{ secrets.RELEASES_TOKEN }}\n"},
 		{"policy-removed", tagPolicyReadStep, ""},
 	} {
@@ -479,14 +512,9 @@ func TestTagPRQualificationWorkflow(t *testing.T) {
 			}
 		})
 	}
-	a, z := strings.Index(s, "      - name: Acquire pinned dependencies"), strings.Index(s, "      - name: Execute tag qualification without credentials")
-	if a < 0 || z <= a {
-		t.Fatal("tag job acquisition/execution boundary missing")
-	}
-	for _, forbidden := range []string{"go run", "go test", "scripts/", "wfctl ", "goreleaser "} {
-		if strings.Contains(s[a:z], forbidden) {
-			t.Fatal("project code executes during credential acquisition")
-		}
+	a, z := strings.Index(s, publicAcquireHeader), strings.Index(s, "      - name: Execute tag qualification without credentials")
+	if a < 0 || z <= a || !publicDependencyAcquisitionContract(s[a:z], s[z:]) {
+		t.Fatal("tag job anonymous acquisition/execution boundary missing")
 	}
 }
 

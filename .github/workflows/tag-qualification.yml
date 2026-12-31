@@ -59,7 +59,7 @@ jobs:
           74d3bbe25fed6b60da15487fdcf4845eb303095e967f78ab34ab0ab435be234b  go.mod
           64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
           4bab12314beb126e5733dcb147d54b2b11d90eba81aa1ccea4c2463f2e943fd3  scripts/check-release-archives.go
-          134f3fc27bfb7ee6ce27a2e5c4336c7b373216d6b9889fcfb5cc8482c1c67a30  scripts/check-release-archives_test.go
+          15273f58d0def15a4e1f3f67c5eeaa774c73a737e45d2fa9e34ad0e551991b49  scripts/check-release-archives_test.go
           83c9c3f02e603e3ef0a9b3318a8be43d9e09483b943137e8169ca12551e3476f  scripts/check-native-release.go
           a942283a5cd2fad447507261aecfefe45fe9c7e97c75284e0664d18ba5edf472  scripts/check-native-release_test.go
           8dccd6a0a76714520195a2e91bae56a5280c50fa381aa90683284477e9e062ca  scripts/qualify-tag-archives.go
@@ -135,7 +135,7 @@ jobs:
           74d3bbe25fed6b60da15487fdcf4845eb303095e967f78ab34ab0ab435be234b  go.mod
           64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
           4bab12314beb126e5733dcb147d54b2b11d90eba81aa1ccea4c2463f2e943fd3  scripts/check-release-archives.go
-          134f3fc27bfb7ee6ce27a2e5c4336c7b373216d6b9889fcfb5cc8482c1c67a30  scripts/check-release-archives_test.go
+          15273f58d0def15a4e1f3f67c5eeaa774c73a737e45d2fa9e34ad0e551991b49  scripts/check-release-archives_test.go
           83c9c3f02e603e3ef0a9b3318a8be43d9e09483b943137e8169ca12551e3476f  scripts/check-native-release.go
           a942283a5cd2fad447507261aecfefe45fe9c7e97c75284e0664d18ba5edf472  scripts/check-native-release_test.go
           8dccd6a0a76714520195a2e91bae56a5280c50fa381aa90683284477e9e062ca  scripts/qualify-tag-archives.go
