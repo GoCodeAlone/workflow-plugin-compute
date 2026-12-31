@@ -15,7 +15,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/GoCodeAlone/workflow-compute/pkg/protocol"
+	"github.com/GoCodeAlone/workflow-plugin-compute-core/protocol"
 	workflowconfig "github.com/GoCodeAlone/workflow/config"
 	sdk "github.com/GoCodeAlone/workflow/plugin/external/sdk"
 )
@@ -38,12 +38,7 @@ type computeCLI struct {
 	stderr io.Writer
 }
 
-type enrollRequest struct {
-	ID           string                `json:"id"`
-	OrgID        string                `json:"org_id"`
-	PoolID       string                `json:"pool_id"`
-	Capabilities protocol.Capabilities `json:"capabilities"`
-}
+type enrollRequest = protocol.AgentEnrollRequest
 
 type cliCommon struct {
 	serverURL string
@@ -475,14 +470,14 @@ func (c *computeCLI) runEnroll(ctx context.Context, args []string) error {
 	poolID := fs.String("pool", "", "pool id")
 	machineID := fs.String("machine-id", "", "stable machine id")
 	memoryBytes := fs.Int64("memory-bytes", 0, "memory bytes")
-	executorProviders := csvFlag{"native-signed"}
-	workloadKinds := csvFlag{string(protocol.WorkloadCommand)}
+	executorProviders := enrollmentCSVFlag{csvFlag{"native-signed"}}
+	workloadKinds := enrollmentCSVFlag{csvFlag{string(protocol.WorkloadCommand)}}
 	fs.Var(&executorProviders, "executor", "executor provider; repeatable or comma-separated")
 	fs.Var(&workloadKinds, "workload-kind", "workload kind; repeatable or comma-separated")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *workerID == "" || *orgID == "" || *poolID == "" {
+	if !validEnrollmentFlag(*workerID) || !validEnrollmentFlag(*orgID) || !validEnrollmentFlag(*poolID) {
 		return errors.New("--id, --org, and --pool are required")
 	}
 	if *machineID == "" {
@@ -505,8 +500,12 @@ func (c *computeCLI) runEnroll(ctx context.Context, args []string) error {
 			}},
 		},
 	}
-	if err := caps.Validate(); err != nil {
-		return fmt.Errorf("invalid enrollment capabilities: %w", err)
+	// Validate only CLI-owned input shape before any request. The server
+	// remains authoritative for capabilities and provider/placement policy.
+	if !validEnrollmentFlag(caps.MachineID) || caps.MemoryBytes <= 0 || caps.CPUCount <= 0 ||
+		!validEnrollmentFlag(caps.OS) || !validEnrollmentFlag(caps.Arch) ||
+		!validEnrollmentList(caps.ExecutorProviders) || !validEnrollmentList(caps.WorkloadKinds) {
+		return errors.New("invalid enrollment capabilities: machine id, positive memory and nonempty executor/workload declarations are required")
 	}
 	client, err := common.client()
 	if err != nil {
@@ -522,6 +521,35 @@ func (c *computeCLI) runEnroll(ctx context.Context, args []string) error {
 		return err
 	}
 	return writeJSON(c.stdout, map[string]any{"agent": agent})
+}
+
+func validEnrollmentFlag(value string) bool {
+	return value != "" && strings.TrimSpace(value) == value && strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+func validEnrollmentList(values []string) bool {
+	if len(values) == 0 {
+		return false
+	}
+	for _, value := range values {
+		if !validEnrollmentFlag(value) {
+			return false
+		}
+	}
+	return true
+}
+
+// Enroll flags must not silently accept an empty declaration. Other commands
+// retain their existing CSV behavior.
+type enrollmentCSVFlag struct{ csvFlag }
+
+func (f *enrollmentCSVFlag) Set(value string) error {
+	for _, part := range strings.Split(value, ",") {
+		if !validEnrollmentFlag(strings.TrimSpace(part)) {
+			return errors.New("enrollment list values must be nonempty")
+		}
+	}
+	return f.csvFlag.Set(value)
 }
 
 func (c *computeCLI) runPools(ctx context.Context, args []string) error {
@@ -1160,10 +1188,10 @@ func sanitizeNetworkAuditRequestError(err error, message string) error {
 	return errors.New(message)
 }
 
-func rewardsForAccount(rewards []map[string]any, accountID string) []map[string]any {
-	matching := make([]map[string]any, 0, len(rewards))
+func rewardsForAccount(rewards []protocol.AccountReward, accountID string) []protocol.AccountReward {
+	matching := make([]protocol.AccountReward, 0, len(rewards))
 	for _, reward := range rewards {
-		if reward["account_id"] == accountID {
+		if reward.AccountID == accountID {
 			matching = append(matching, reward)
 		}
 	}
@@ -1307,7 +1335,7 @@ type poolSummary struct {
 	StalledTasks int    `json:"stalled_tasks"`
 }
 
-func summarizePools(agents []protocol.Worker, tasks []protocol.Task) []poolSummary {
+func summarizePools(agents []protocol.Agent, tasks []protocol.Task) []poolSummary {
 	byKey := make(map[string]*poolSummary)
 	get := func(orgID, poolID string) *poolSummary {
 		key := orgID + "\x00" + poolID
@@ -1319,7 +1347,7 @@ func summarizePools(agents []protocol.Worker, tasks []protocol.Task) []poolSumma
 	for _, agent := range agents {
 		summary := get(agent.OrgID, agent.PoolID)
 		summary.Agents++
-		if agent.Status == protocol.WorkerOnline {
+		if agent.Status == protocol.AgentOnline {
 			summary.OnlineAgents++
 		}
 	}

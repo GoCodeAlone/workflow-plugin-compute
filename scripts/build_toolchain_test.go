@@ -28,14 +28,19 @@ func TestBuildCompilerPins(t *testing.T) {
 				t.Error("job must disable automatic toolchain switching")
 			}
 			check := strings.Index(config, "run: go run ./scripts/check-build-toolchain.go")
-			if check < strings.Index(config, "uses: actions/setup-go@") || check > strings.Index(config, "- name: Configure private Go modules") {
-				t.Error("compiler check must precede build steps")
+			next := "- name: Test"
+			if name == "release" {
+				next = "- name: Install authenticated wfctl"
+			}
+			setup, first := strings.Index(config, "uses: actions/setup-go@"), strings.Index(config, next)
+			if setup < 0 || check <= setup || first <= check {
+				t.Error("compiler check must precede public build steps")
 			}
 		})
 	}
 	mod := readBuildConfig(t, "go.mod")
-	if !strings.Contains(mod, "\ngo 1.26.4\n") || strings.Contains(mod, "\ntoolchain ") {
-		t.Error("library minimum must be Go 1.26.4 without automatic toolchain selection")
+	if !strings.Contains(mod, "\ngo 1.27.2\n") || strings.Contains(mod, "\ntoolchain ") {
+		t.Error("library minimum must be Go 1.27.2 without automatic toolchain selection")
 	}
 }
 
@@ -68,54 +73,70 @@ func TestReleaseArtifactCompilerGuards(t *testing.T) {
 	}
 }
 
-func TestAuxiliaryComputeCompilerSelection(t *testing.T) {
-	config := readBuildConfig(t, ".github/workflows/build.yml")
-	const (
-		binary  = `"$RUNNER_TEMP/workflow-compute-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"`
-		runtime = "timeout --kill-after=5s 20s " + binary
-	)
-	// Auxiliary Go commands inherit the job's pinned local compiler. Runtime
-	// checks reuse the built CLI and keep their isolated host-tool path.
-	if strings.Count(config, "GOTOOLCHAIN:") != 1 || strings.Contains(config, "GOTOOLCHAIN=") {
-		t.Error("auxiliary commands must inherit the pinned job compiler without toolchain overrides")
-	}
-	checks := []struct {
-		name string
-		want []string
-	}{
-		{"Build workflow-compute CLI for setup checks", []string{
-			"        working-directory: workflow-compute\n",
-			"        env:\n          GOWORK: \"off\"\n",
-			"        run: timeout --kill-after=5s 3m go build -o " + binary + " ./cmd/compute\n",
-		}},
-		{"Verify workflow-compute setup runtime surface", []string{
-			"help_output=\"$(" + runtime + " agent setup --help 2>&1)\"",
-		}},
-		{"Verify projectless agent setup CLI", []string{
-			`mkdir "$plugin_dir/runtime-probe-path"`,
-			`compat_output="$(timeout --kill-after=5s 20s env PATH="$plugin_dir/runtime-probe-path" ` + binary + " \\",
-		}},
-		{"Check workflow-compute provider alignment", []string{
-			`        run: scripts/check-workflow-compute-alignment.sh "$GITHUB_WORKSPACE/workflow-compute"`,
-		}},
-	}
-	previous := -1
-	for _, check := range checks {
-		start := strings.Index(config, "      - name: "+check.name+"\n")
-		if start <= previous {
-			t.Fatalf("missing or out-of-order auxiliary check: %s", check.name)
+func TestPublicComputeCompilerSelection(t *testing.T) {
+	for _, workflow := range []string{"build", "release"} {
+		config := readBuildConfig(t, ".github/workflows/"+workflow+".yml")
+		if strings.Count(config, "GOTOOLCHAIN:") != 1 || !strings.Contains(config, "GOTOOLCHAIN: local\n") {
+			t.Error("public commands must inherit pinned local compiler without overrides")
 		}
-		previous = start
-		t.Run(check.name, func(t *testing.T) {
-			step := config[start:]
-			if next := strings.Index(step[1:], "\n      - "); next >= 0 {
-				step = step[:next+2]
+		// Isolated env -i bootstrap may explicitly repeat the same local policy.
+		// No shell assignment can select a different toolchain.
+		for _, occurrence := range strings.Split(config, "GOTOOLCHAIN=")[1:] {
+			if !strings.HasPrefix(occurrence, "local ") && !strings.HasPrefix(occurrence, "local\n") {
+				t.Error("public commands must not override the local toolchain policy")
 			}
-			for _, want := range check.want {
-				if !strings.Contains(step, want) {
-					t.Errorf("auxiliary check must contain %q", want)
-				}
+		}
+		for _, setting := range []string{
+			"GOAUTH: 'off'",
+			"GOENV: 'off'",
+			"GOPROXY: https://proxy.golang.org",
+			"GOSUMDB: sum.golang.org",
+			"GOVCS: '*:off'",
+			"GOPRIVATE: ''",
+			"GONOPROXY: ''",
+			"GONOSUMDB: ''",
+			"persist-credentials: false",
+		} {
+			if !strings.Contains(config, setting) {
+				t.Errorf("missing public dependency setting %q", setting)
 			}
-		})
+		}
+		for _, forbidden := range []string{
+			"Configure private Go modules",
+			"repository: GoCodeAlone/workflow-compute",
+			"working-directory: workflow-compute",
+			"check-workflow-compute-alignment.sh",
+		} {
+			if strings.Contains(config, forbidden) {
+				t.Errorf("public compiler depends on private source: %q", forbidden)
+			}
+		}
+	}
+	config := readBuildConfig(t, ".github/workflows/build.yml")
+	start := strings.Index(config, "      - name: Verify projectless agent setup CLI")
+	if start < 0 {
+		t.Fatal("missing public setup CLI qualification")
+	}
+	step := config[start:]
+	end := strings.Index(step[1:], "\n      - ")
+	if end >= 0 {
+		step = step[:end+2]
+	}
+	// The public CLI still proves the rendered contract and secret redaction.
+	// The private host owner independently executes its actual setup CLI.
+	for _, marker := range []string{
+		"wfctl plugin run --plugin-dir",
+		"compute agent setup",
+		"--runtime managed-containerd",
+		"--runtime auto",
+		"dry-run output leaked setup secret material",
+		"runtime_selection",
+		"ManagedRuntimeBundleInstaller",
+		"agent_setup_command",
+		"dry-run command recursively targets wfctl plugin run",
+	} {
+		if !strings.Contains(step, marker) {
+			t.Errorf("missing public setup contract assertion %q", marker)
+		}
 	}
 }

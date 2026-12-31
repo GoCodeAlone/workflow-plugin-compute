@@ -311,13 +311,13 @@ func (q tagQualification) execute(out io.Writer) error {
 			return errors.New("qualification receipts must be fresh")
 		}
 	}
-	markerPath := filepath.Join(q.root, "credentials-removed")
+	markerPath := filepath.Join(q.root, "public-closure-verified")
 	if _, e := tagFileHash(markerPath, 16, false); e != nil {
-		return errors.New("credential-removal prerequisite missing")
+		return errors.New("public dependency closure prerequisite missing")
 	}
 	marker, e := os.ReadFile(markerPath)
-	if e != nil || string(marker) != "removed\n" {
-		return errors.New("credential-removal prerequisite missing")
+	if e != nil || string(marker) != "verified\n" {
+		return errors.New("public dependency closure prerequisite missing")
 	}
 	authConfigs, e := filepath.Glob(filepath.Join(q.root, "auth.*", ".gitconfig"))
 	if e != nil || len(authConfigs) != 0 {

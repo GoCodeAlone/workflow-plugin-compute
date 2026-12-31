@@ -151,7 +151,7 @@ func TestTagToolAuthenticationStopsBeforeExecution(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	if e := os.WriteFile(filepath.Join(root, "credentials-removed"), []byte("removed\n"), 0600); e != nil {
+	if e := os.WriteFile(filepath.Join(root, "public-closure-verified"), []byte("verified\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
 	tool := filepath.Join(root, "inert-tool")
@@ -162,50 +162,103 @@ func TestTagToolAuthenticationStopsBeforeExecution(t *testing.T) {
 		t.Fatal("unauthenticated tool executed")
 		return nil, nil
 	}}
+	// The pre-existing stale acquisition credential file refusal remains
+	// enforced even though the new acquisition never creates one.
+	auth := filepath.Join(root, "auth.fixture")
+	if e := os.Mkdir(auth, 0700); e != nil {
+		t.Fatal(e)
+	}
+	residue := filepath.Join(auth, ".gitconfig")
+	if e := os.WriteFile(residue, []byte("inert-residue-marker"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := q.execute(&bytes.Buffer{}); e == nil || !strings.Contains(e.Error(), "acquisition credential files remain") || strings.Contains(e.Error(), "inert-residue-marker") {
+		t.Fatal("stale credential file not refused before execution")
+	}
+	if e := os.Remove(residue); e != nil {
+		t.Fatal(e)
+	}
 	if e := q.execute(&bytes.Buffer{}); e == nil || !strings.Contains(e.Error(), "engine authentication failed") {
 		t.Fatalf("authentication boundary did not reach expected engine refusal: %v", e)
 	}
 }
 
-func TestOwnedCredentialResidueBoundary(t *testing.T) {
-	b, e := os.ReadFile("../.github/workflows/tag-qualification.yml")
-	if e != nil {
-		t.Fatal(e)
+func TestPublicDependencyAcquisitionBoundary(t *testing.T) {
+	b, err := os.ReadFile("../.github/workflows/tag-qualification.yml")
+	if err != nil {
+		t.Fatal(err)
 	}
 	s := string(b)
-	a := strings.Index(s, "          set +e\n")
-	if a < 0 {
-		t.Fatal("residue boundary missing")
+	_, step, found := strings.Cut(s, "      - name: Acquire pinned public dependencies without credentials\n")
+	if !found {
+		t.Fatal("public dependency acquisition missing")
 	}
-	z := strings.Index(s[a:], "          test \"$(du -sk")
-	if z < 0 {
-		t.Fatal("residue boundary missing")
+	step, _, _ = strings.Cut(step, "\n      - name: ")
+	_, block, found := strings.Cut(step, "        run: |\n")
+	if !found {
+		t.Fatal("public acquisition body missing")
 	}
-	block := s[a : a+z]
-	for _, present := range []bool{false, true} {
-		t.Run(map[bool]string{false: "clean", true: "residue"}[present], func(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "anonymous-complete", true: "resolution-failure"}[fail], func(t *testing.T) {
 			root := t.TempDir()
-			value := "harmless input"
-			if present {
-				value = "inert-residue-marker"
+			for _, dir := range []string{"bin", "gopath", "module-cache", "build-cache", "acquire-tmp"} {
+				if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if e := os.WriteFile(filepath.Join(root, "input"), []byte(value), 0600); e != nil {
-				t.Fatal(e)
+			if fail {
+				if err := os.WriteFile(filepath.Join(root, "gopath", "fail"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Exercise the actual acquisition shell with an inert Go shim.
+			// The child must not receive even a synthetic ambient credential.
+			const fake = `#!/bin/sh
+set -eu
+test "${GOAUTH}" = off
+test "${GOENV}" = off
+test "${GOWORK}" = off
+test "${GOPROXY}" = https://proxy.golang.org
+test "${GOSUMDB}" = sum.golang.org
+test "${GOVCS}" = '*:off'
+test "${GIT_CONFIG_GLOBAL}" = /dev/null
+test "${GOPRIVATE}" = ''
+test "${GONOPROXY}" = ''
+test "${GONOSUMDB}" = ''
+test -z "${RELEASES_TOKEN+x}"
+test -z "${GITHUB_TOKEN+x}"
+case "$*" in
+  'mod tidy -diff'|'list -m -json all'|'list -deps -test ./...') ;;
+  *) exit 99 ;;
+esac
+printf '%s\n' "$*" >> "$GOPATH/calls"
+if test -f "$GOPATH/fail" && test "$*" = 'list -m -json all'; then exit 7; fi
+`
+			if err := os.WriteFile(filepath.Join(root, "bin", "go"), []byte(fake), 0700); err != nil {
+				t.Fatal(err)
 			}
 			cmd := exec.Command("/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", block)
-			cmd.Env = []string{"PATH=/usr/bin:/bin", "OWNED_ROOT=" + root, "RELEASES_TOKEN=inert-residue-marker"}
+			cmd.Env = []string{"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin", "OWNED_ROOT=" + root, "RELEASES_TOKEN=inert-residue-marker", "GITHUB_TOKEN=inert-residue-marker"}
 			var out, errout bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &errout
-			e := cmd.Run()
-			if (e != nil) != present || strings.Contains(out.String()+errout.String(), "inert-residue-marker") {
-				t.Fatalf("owned residue guard failed: %v", e)
+			err := cmd.Run()
+			if (err != nil) != fail || strings.Contains(out.String()+errout.String(), "inert-residue-marker") {
+				t.Fatalf("anonymous acquisition boundary failed: %v", err)
 			}
-			_, e = os.Lstat(filepath.Join(root, "credentials-removed"))
-			if present && !os.IsNotExist(e) {
-				t.Fatal("residue created execution marker")
+			calls, err := os.ReadFile(filepath.Join(root, "gopath", "calls"))
+			want := "mod tidy -diff\nlist -m -json all\n"
+			if !fail {
+				want += "list -deps -test ./...\n"
 			}
-			if !present && e != nil {
-				t.Fatal("clean input did not permit execution")
+			if err != nil || string(calls) != want {
+				t.Fatal("unexpected acquisition order or replay")
+			}
+			marker, err := os.ReadFile(filepath.Join(root, "public-closure-verified"))
+			if fail && !os.IsNotExist(err) {
+				t.Fatal("failed resolution created execution marker")
+			}
+			if !fail && (err != nil || string(marker) != "verified\n") {
+				t.Fatal("complete anonymous closure did not permit execution")
 			}
 		})
 	}

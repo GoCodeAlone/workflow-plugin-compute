@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/GoCodeAlone/workflow-compute/pkg/protocol"
+	"github.com/GoCodeAlone/workflow-plugin-compute-core/protocol"
 )
 
 func TestT542_CLIAgentSetupHelpWorksProjectlessly(t *testing.T) {
@@ -1238,11 +1238,11 @@ func TestT6_CLIEnrollRequiresExplicitMemory(t *testing.T) {
 }
 
 func TestT6_CLIPoolsSummarizeObservedState(t *testing.T) {
-	summaries := summarizePools([]protocol.Worker{{
+	summaries := summarizePools([]protocol.Agent{{
 		ID:     "worker-1",
 		OrgID:  "org-1",
 		PoolID: "pool-1",
-		Status: protocol.WorkerOnline,
+		Status: protocol.AgentOnline,
 	}}, []protocol.Task{{
 		ID:     "task-1",
 		OrgID:  "org-1",

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"time"
 
 	coreprotocol "github.com/GoCodeAlone/workflow-plugin-compute-core/protocol"
@@ -84,13 +83,7 @@ func coreWorkloadHash(workload coreprotocol.WorkloadSpec) string {
 }
 
 func (c *computeClient) submitCoreTask(ctx context.Context, task coreprotocol.Task) (coreprotocol.Task, error) {
-	var out struct {
-		Task coreprotocol.Task `json:"task"`
-	}
-	if err := c.doJSON(ctx, http.MethodPost, "/v1/tasks", task, http.StatusCreated, &out); err != nil {
-		return coreprotocol.Task{}, err
-	}
-	return out.Task, nil
+	return c.core.SubmitTask(ctx, task)
 }
 
 func coreTaskOutput(task coreprotocol.Task) map[string]any {
