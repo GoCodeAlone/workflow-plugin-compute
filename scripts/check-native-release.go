@@ -56,18 +56,19 @@ type nativeValidationReceipt struct {
 // Failure diagnostics are deliberately distinct from an accepted native
 // receipt: fixed facts only, with no paths, child output or error strings.
 type nativeFailureDiagnostic struct {
-	Schema         int    `json:"schema"`
-	Scope          string `json:"scope"`
-	PrimaryPhase   string `json:"primary_phase"`
-	VerifierResult string `json:"verifier_result"`
-	Joined         bool   `json:"joined"`
-	Exit           *int   `json:"exit,omitempty"`
-	Cleanup        string `json:"cleanup"`
-	CleanupPhase   string `json:"cleanup_phase,omitempty"`
-	CleanupReason  string `json:"cleanup_reason,omitempty"`
-	TmpBytes       *int   `json:"tmpdir_bytes,omitempty"`
-	ReasonHint     string `json:"reason_hint,omitempty"`
-	SocketBytes    *int   `json:"socket_path_bytes,omitempty"`
+	Schema         int                 `json:"schema"`
+	Scope          string              `json:"scope"`
+	PrimaryPhase   string              `json:"primary_phase"`
+	VerifierResult string              `json:"verifier_result"`
+	Joined         bool                `json:"joined"`
+	Exit           *int                `json:"exit,omitempty"`
+	Cleanup        string              `json:"cleanup"`
+	CleanupPhase   string              `json:"cleanup_phase,omitempty"`
+	CleanupReason  string              `json:"cleanup_reason,omitempty"`
+	RepairCensus   *nativeRepairCensus `json:"repair_census,omitempty"`
+	TmpBytes       *int                `json:"tmpdir_bytes,omitempty"`
+	ReasonHint     string              `json:"reason_hint,omitempty"`
+	SocketBytes    *int                `json:"socket_path_bytes,omitempty"`
 }
 
 func writeNativeFailureDiagnostic(path string, diagnostic nativeFailureDiagnostic) error {
@@ -289,6 +290,12 @@ func checkNativeRelease(root string, args []string, opt nativeCheckOptions) (res
 		if e := cleanupErr; e != nil {
 			diagnostic.Cleanup = "failed"
 			diagnostic.CleanupPhase, diagnostic.CleanupReason = nativeCleanupFacts(e)
+			if diagnostic.CleanupPhase == "repair" && diagnostic.CleanupReason == "repair-directory-budget" {
+				var census *nativeRepairCensusFailure
+				if errors.As(e, &census) {
+					diagnostic.RepairCensus = &census.census
+				}
+			}
 			err = errors.Join(err, fmt.Errorf("owned verifier cleanup failed: %w", e))
 			result = ""
 		}
@@ -318,7 +325,7 @@ func checkNativeRelease(root string, args []string, opt nativeCheckOptions) (res
 	}
 	cmd := exec.Command(opt.tool, "plugin", "verify-capabilities", "--binary", artifact, root)
 	cmd.Dir = root
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + tmp, "LANG=C", "LC_ALL=C", "WFCTL_DIFFCACHE=:memory:", "WFCTL_NO_UPDATE_CHECK=1", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + tmp, "LANG=C", "LC_ALL=C", "WFCTL_DIFFCACHE=:memory:", "WFCTL_NO_UPDATE_CHECK=1", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GOAUTH=off", "GOTELEMETRY=off", "GOPROXY=off", "GOSUMDB=off", "GOVCS=*:off", "GOPACKAGESDRIVER=off", "GIT_ALLOW_PROTOCOL=file", "GIT_NO_LAZY_FETCH=1"}
 	// No raw plugin output or inherited stdin: only fixed gate diagnostics.
 	var reported nativeReportedOutput
 	cmd.Stdout, cmd.Stderr = io.Discard, &reported
@@ -775,6 +782,46 @@ func nativeRepairOwned(info, root os.FileInfo) bool {
 	return ok && rootOK && int(child.Uid) == os.Geteuid() && child.Dev == base.Dev
 }
 
+// The existing directory-budget refusal can describe the bounded partial
+// observation without retaining any relative names. Classes are lexical
+// locations under the already owned HOME/TMPDIR, not attribution of origin.
+type nativeRepairCensus struct {
+	Directories  int `json:"directories"`
+	Candidates   int `json:"candidates"`
+	GoModules    int `json:"go_modules"`
+	GoToolchains int `json:"go_toolchains"`
+	GoBuildCache int `json:"go_build_cache"`
+	WfctlCache   int `json:"wfctl_cache"`
+	OtherHome    int `json:"other_home"`
+	OtherTemp    int `json:"other_temp"`
+}
+
+func (c *nativeRepairCensus) observe(rel string) {
+	c.Directories++
+	within := func(prefix string) bool { return rel == prefix || strings.HasPrefix(rel, prefix+"/") }
+	switch {
+	case strings.HasPrefix(rel, "h/go/pkg/mod/golang.org/toolchain@"):
+		c.GoToolchains++
+	case within("h/go/pkg/mod"):
+		c.GoModules++
+	case within("h/.cache/go-build"):
+		c.GoBuildCache++
+	case within("h/.cache/wfctl"):
+		c.WfctlCache++
+	case within("h"):
+		c.OtherHome++
+	default:
+		c.OtherTemp++
+	}
+}
+
+type nativeRepairCensusFailure struct {
+	census nativeRepairCensus
+}
+
+func (e *nativeRepairCensusFailure) Error() string { return nativeRepairDirectoryBudget.Error() }
+func (e *nativeRepairCensusFailure) Unwrap() error { return nativeRepairDirectoryBudget }
+
 type nativeRepairCandidate struct {
 	rel      string
 	file     *os.File
@@ -820,6 +867,7 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 		}
 	}()
 	entries, dirs := 0, 1
+	var census nativeRepairCensus
 	var visit func(*os.File, string, int) error
 	visit = func(dir *os.File, rel string, depth int) error {
 		if depth > nativeRepairMaxDepth {
@@ -858,8 +906,11 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 				}
 				dirs++
 				mode := info.Mode()
+				childRel := filepath.Join(rel, name)
+				census.observe(childRel)
 				if dirs > nativeRepairMaxDirs {
-					return nativeRepairDirectoryBudget
+					census.Candidates = len(candidates)
+					return &nativeRepairCensusFailure{census: census}
 				}
 				if mode.Perm()&0500 != 0500 || mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
 					return nativeRepairDirectoryMode
@@ -872,7 +923,6 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 				if statErr != nil || !os.SameFile(info, heldInfo) || !nativeRepairOwned(heldInfo, rootInfo) || info.Mode() != heldInfo.Mode() {
 					return errors.Join(nativeRepairChildIdentity, statErr, child.Close())
 				}
-				childRel := filepath.Join(rel, name)
 				keep := mode.Perm()&0200 == 0
 				if keep {
 					if len(candidates) >= nativeRepairMaxChanges {

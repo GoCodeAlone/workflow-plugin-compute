@@ -73,8 +73,25 @@ func nativeEnvironment(t *testing.T, cmd *exec.Cmd, root string) string {
 		}
 		values[k] = v
 	}
-	if len(values) != 10 || values["WFCTL_NO_UPDATE_CHECK"] != "1" || values["PATH"] != "/usr/bin:/bin" || values["LANG"] != "C" || values["LC_ALL"] != "C" || values["WFCTL_DIFFCACHE"] != ":memory:" || values["GIT_CONFIG_NOSYSTEM"] != "1" || values["GIT_CONFIG_GLOBAL"] != "/dev/null" || values["GIT_TERMINAL_PROMPT"] != "0" {
+	if len(values) != 21 || values["WFCTL_NO_UPDATE_CHECK"] != "1" || values["PATH"] != "/usr/bin:/bin" || values["LANG"] != "C" || values["LC_ALL"] != "C" || values["WFCTL_DIFFCACHE"] != ":memory:" || values["GIT_CONFIG_NOSYSTEM"] != "1" || values["GIT_CONFIG_GLOBAL"] != "/dev/null" || values["GIT_TERMINAL_PROMPT"] != "0" {
 		t.Fatal("child environment is not the exact allowlist")
+	}
+	for key, value := range map[string]string{
+		"GOTOOLCHAIN":        "local",
+		"GOENV":              "off",
+		"GOWORK":             "off",
+		"GOAUTH":             "off",
+		"GOTELEMETRY":        "off",
+		"GOPROXY":            "off",
+		"GOSUMDB":            "off",
+		"GOVCS":              "*:off",
+		"GOPACKAGESDRIVER":   "off",
+		"GIT_ALLOW_PROTOCOL": "file",
+		"GIT_NO_LAZY_FETCH":  "1",
+	} {
+		if values[key] != value {
+			t.Fatal("child offline tool policy differs")
+		}
 	}
 	for _, name := range []string{"HOME", "TMPDIR"} {
 		st, e := os.Stat(values[name])
@@ -1449,6 +1466,11 @@ func TestNativeRepairModeDiagnosticProducer(t *testing.T) {
 // The private HOME is an actual descendant created by the checker, then the
 // joined verifier makes it restrictive too. The root itself is never a candidate.
 func TestNativePermissionRepairCompleteDirectoryBound(t *testing.T) {
+	// Ambient settings cannot weaken the verifier's fixed offline policy or
+	// redirect its isolated HOME/TMPDIR to inherited caches or credentials.
+	for _, key := range []string{"GOTOOLCHAIN", "GOENV", "GOWORK", "GOAUTH", "GOTELEMETRY", "GOPROXY", "GOSUMDB", "GOVCS", "GOPACKAGESDRIVER", "GIT_ALLOW_PROTOCOL", "GIT_NO_LAZY_FETCH", "GOPATH", "GOMODCACHE", "GOCACHE", "GOFLAGS", "GITHUB_TOKEN"} {
+		t.Setenv(key, "inert-ambient-marker")
+	}
 	if os.Geteuid() == 0 {
 		t.Fatal("repair permission fixture requires non-root execution")
 	}
@@ -1568,6 +1590,81 @@ func TestNativePermissionRepairCompleteDirectoryBound(t *testing.T) {
 			if json.Unmarshal(b, &d) != nil || d.PrimaryPhase != "none" || d.VerifierResult != "exited" || !d.Joined || d.Exit == nil || *d.Exit != 0 || d.Cleanup != "failed" || d.CleanupPhase != "repair" || d.CleanupReason != "repair-directory-budget" || bytes.Contains(b, []byte(owned)) {
 				t.Fatal("over-budget repair diagnostic differs from actual refusal")
 			}
+			want := nativeRepairCensus{Directories: 256, Candidates: 255, OtherHome: 1, OtherTemp: 255}
+			if d.RepairCensus == nil || *d.RepairCensus != want || bytes.Contains(b, []byte("inert-ambient-marker")) {
+				t.Fatal("actual bounded census did not emit exact closed counts")
+			}
+			t.Logf("NATIVE_REPAIR_CENSUS_FIXTURE:%s", bytes.TrimSpace(b))
 		})
+	}
+}
+
+// Exercise the real existing census with known lexical classes, an unknown
+// private name, and exactly one over-budget descendant. No extra traversal.
+func TestNativeRepairCensusClasses(t *testing.T) {
+	parent := nativeOwnedTestParent(t)
+	w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() {
+		if e := w.cleanup(); e != nil {
+			t.Error("owned fixture cleanup failed")
+		}
+	})
+	paths := []string{
+		"h", "h/go", "h/go/pkg", "h/go/pkg/mod",
+		"h/go/pkg/mod/example@v1", "h/go/pkg/mod/golang.org",
+		"h/go/pkg/mod/golang.org/toolchain@fixture", "h/go/pkg/mod/golang.org/toolchain@fixture/src",
+		"h/.cache", "h/.cache/go-build", "h/.cache/go-build/a",
+		"h/.cache/wfctl", "h/.cache/wfctl/cache", "h/inert-private-name",
+	}
+	for _, rel := range paths {
+		if e = os.Mkdir(filepath.Join(w.path, rel), 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for i := 0; i < 256-len(paths); i++ {
+		if e = os.Mkdir(filepath.Join(w.path, fmt.Sprintf("inert-private-%03d", i)), 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	restricted := filepath.Join(w.path, "h", "inert-private-name")
+	if e = os.WriteFile(filepath.Join(restricted, "owned-file"), []byte("fixture"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	identity, e := os.Lstat(restricted)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() {
+		current, e := os.Lstat(restricted)
+		if e != nil || !os.SameFile(identity, current) {
+			t.Error("owned fixture identity changed; restore refused")
+			return
+		}
+		if e = os.Chmod(restricted, 0700); e != nil {
+			t.Error("owned fixture restore failed")
+		}
+	})
+	if e = os.Chmod(restricted, 0500); e != nil {
+		t.Fatal(e)
+	}
+	count, e := w.repairRestrictiveDirectories()
+	var refusal *nativeRepairCensusFailure
+	if count != 0 || !errors.Is(e, nativeRepairDirectoryBudget) || !errors.As(e, &refusal) {
+		t.Fatal("actual bounded census did not refuse before change")
+	}
+	want := nativeRepairCensus{Directories: 256, Candidates: refusal.census.Candidates, GoModules: 3, GoToolchains: 2, GoBuildCache: 2, WfctlCache: 2, OtherHome: 5, OtherTemp: 242}
+	if refusal.census != want || want.Candidates < 0 || want.Candidates > 1 {
+		t.Fatal("actual lexical path class counts differ")
+	}
+	wire, e := json.Marshal(refusal.census)
+	if e != nil || bytes.Contains(wire, []byte("inert-private")) || bytes.Contains(wire, []byte(w.path)) {
+		t.Fatal("census disclosed a raw path")
+	}
+	current, e := os.Lstat(restricted)
+	if e != nil || !os.SameFile(identity, current) || current.Mode().Perm() != 0500 {
+		t.Fatal("over-budget census changed an owned directory")
 	}
 }

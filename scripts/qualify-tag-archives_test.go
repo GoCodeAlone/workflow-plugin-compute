@@ -597,7 +597,17 @@ func TestTagCleanupPhaseWire(t *testing.T) {
 		{"valid-repair-entry-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-entry-budget"`, `"observation":"refused"`},
 		{"valid-repair-child-name", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-child-name"`, `"observation":"refused"`},
 		{"valid-repair-foreign-child", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-foreign-child"`, `"observation":"refused"`},
-		{"valid-repair-directory-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget"`, `"observation":"refused"`},
+		{"valid-repair-directory-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"refused"`},
+		{"missing-repair-census", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget"`, `"observation":"unusable"`},
+		{"invalid-census-count", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":243}`, `"observation":"unusable"`},
+		{"invalid-census-negative", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_modules":-1,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-candidates", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":256,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-directory-total", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":257,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-extra-path", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242,"path":"inert-private-path"}`, `"observation":"unusable"`},
+		{"invalid-census-duplicate", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-other-repair-reason", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-mode","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-other-phase", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"remove","cleanup_reason":"permission-denied","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-missing-zero-field", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":245}`, `"observation":"unusable"`},
 		{"valid-repair-directory-mode", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-mode"`, `"observation":"refused"`},
 		{"valid-repair-child-identity", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-child-identity"`, `"observation":"refused"`},
 		{"valid-repair-change-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-change-budget"`, `"observation":"refused"`},
@@ -698,5 +708,37 @@ func TestTagRepairSemanticProducerCrossing(t *testing.T) {
 	_, e = runTagChild(t.TempDir(), []string{"PATH=/usr/bin:/bin", "NATIVE_CHECK_RECEIPT=" + receipt}, []string{"/bin/sh", "-c", "exit 1"})
 	if e == nil || !strings.Contains(e.Error(), `"observation":"refused"`) || !strings.Contains(e.Error(), `"cleanup_phase":"repair"`) || !strings.Contains(e.Error(), `"cleanup_reason":"repair-directory-mode"`) {
 		t.Fatal("actual repair semantic reason did not cross strict consumer")
+	}
+}
+
+func TestTagRepairCensusProducerCrossing(t *testing.T) {
+	argv := []string{filepath.Join(runtime.GOROOT(), "bin/go"), "test", "-v", "-count=1", "-p=1", "-timeout=30s", "-run", "^TestNativePermissionRepairCompleteDirectoryBound$/^descendants-256$", "check-native-release.go", "check-native-release_test.go"}
+	b, e := runTagChild(".", os.Environ(), argv)
+	if e != nil {
+		t.Fatal("actual repair census producer fixture failed")
+	}
+	var wire string
+	for _, line := range strings.Split(string(b), "\n") {
+		if _, v, ok := strings.Cut(line, "NATIVE_REPAIR_CENSUS_FIXTURE:"); ok {
+			if wire != "" {
+				t.Fatal("ambiguous repair census fixture")
+			}
+			wire = v
+		}
+	}
+	if wire == "" {
+		t.Fatal("actual repair census producer not observed")
+	}
+	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	receipt := filepath.Join(dir, "native.json")
+	if e := os.WriteFile(receipt+".status", []byte(wire), 0600); e != nil {
+		t.Fatal(e)
+	}
+	_, e = runTagChild(t.TempDir(), []string{"PATH=/usr/bin:/bin", "NATIVE_CHECK_RECEIPT=" + receipt}, []string{"/bin/sh", "-c", "exit 1"})
+	if e == nil || !strings.Contains(e.Error(), `"observation":"refused"`) || !strings.Contains(e.Error(), `"cleanup_phase":"repair"`) || !strings.Contains(e.Error(), `"cleanup_reason":"repair-directory-budget"`) || !strings.Contains(e.Error(), `"repair_census":{"directories":256,"candidates":255,"go_modules":0,"go_toolchains":0,"go_build_cache":0,"wfctl_cache":0,"other_home":1,"other_temp":255}`) {
+		t.Fatal("actual repair census did not cross strict consumer")
 	}
 }

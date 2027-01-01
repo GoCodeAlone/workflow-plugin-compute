@@ -89,19 +89,47 @@ func runTagChild(dir string, env, argv []string) ([]byte, error) {
 }
 
 // Diagnostic-only wire. It never authorizes an artifact or changes failure.
+// Fixed counts from the native checker's existing bounded directory census.
+// No path strings or creator attribution cross the diagnostic boundary.
+type tagNativeRepairCensus struct {
+	Directories  int `json:"directories"`
+	Candidates   int `json:"candidates"`
+	GoModules    int `json:"go_modules"`
+	GoToolchains int `json:"go_toolchains"`
+	GoBuildCache int `json:"go_build_cache"`
+	WfctlCache   int `json:"wfctl_cache"`
+	OtherHome    int `json:"other_home"`
+	OtherTemp    int `json:"other_temp"`
+}
+
+func (c *tagNativeRepairCensus) valid() bool {
+	if c == nil || c.Directories != 256 || c.Candidates < 0 || c.Candidates >= c.Directories {
+		return false
+	}
+	total := 0
+	for _, count := range []int{c.GoModules, c.GoToolchains, c.GoBuildCache, c.WfctlCache, c.OtherHome, c.OtherTemp} {
+		if count < 0 || count > c.Directories {
+			return false
+		}
+		total += count
+	}
+	return total == c.Directories
+}
+
 type tagNativeStatus struct {
-	Schema         int    `json:"schema"`
-	Scope          string `json:"scope"`
-	PrimaryPhase   string `json:"primary_phase"`
-	VerifierResult string `json:"verifier_result"`
-	Joined         bool   `json:"joined"`
-	Exit           *int   `json:"exit,omitempty"`
-	Cleanup        string `json:"cleanup"`
-	CleanupPhase   string `json:"cleanup_phase,omitempty"`
-	CleanupReason  string `json:"cleanup_reason,omitempty"`
-	TmpBytes       *int   `json:"tmpdir_bytes,omitempty"`
-	ReasonHint     string `json:"reason_hint,omitempty"`
-	SocketBytes    *int   `json:"socket_path_bytes,omitempty"`
+	Schema         int                    `json:"schema"`
+	Scope          string                 `json:"scope"`
+	PrimaryPhase   string                 `json:"primary_phase"`
+	VerifierResult string                 `json:"verifier_result"`
+	Joined         bool                   `json:"joined"`
+	Exit           *int                   `json:"exit,omitempty"`
+	Cleanup        string                 `json:"cleanup"`
+	CleanupPhase   string                 `json:"cleanup_phase,omitempty"`
+	CleanupReason  string                 `json:"cleanup_reason,omitempty"`
+	RepairCensus   *tagNativeRepairCensus `json:"repair_census,omitempty"`
+	TmpBytes       *int                   `json:"tmpdir_bytes,omitempty"`
+	ReasonHint     string                 `json:"reason_hint,omitempty"`
+	SocketBytes    *int                   `json:"socket_path_bytes,omitempty"`
 }
 
 func tagNativeDiagnostic(source string, env []string) string {
@@ -196,6 +224,13 @@ func tagNativeDiagnostic(source string, env []string) string {
 			return unusable
 		}
 	} else if d.CleanupPhase != "" || d.CleanupReason != "" {
+		return unusable
+	}
+	if d.Cleanup == "failed" && d.CleanupPhase == "repair" && d.CleanupReason == "repair-directory-budget" {
+		if !d.RepairCensus.valid() {
+			return unusable
+		}
+	} else if d.RepairCensus != nil {
 		return unusable
 	}
 	if d.TmpBytes != nil && (*d.TmpBytes <= 0 || *d.TmpBytes > 4096) {
