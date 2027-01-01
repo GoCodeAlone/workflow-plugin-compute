@@ -376,6 +376,26 @@ func TestNativeReleaseCLI(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	// The checker now uses the already locked public x/sys module. Build
+	// its actual CLI once from the source module with anonymous, offline,
+	// read-only module resolution; then run the built binary from the same
+	// isolated release fixture cwd as before. Do not build in the fixture's
+	// out-of-module cwd or change the fixture's release scope assertions.
+	binary := filepath.Join(t.TempDir(), "native-release-checker")
+	build := exec.Command(filepath.Join(runtime.GOROOT(), "bin/go"), "build", "-mod=readonly", "-o", binary, script)
+	build.Dir = filepath.Dir(script)
+	for _, key := range []string{"PATH", "HOME", "TMPDIR", "GOTMPDIR", "GOPATH", "GOMODCACHE", "GOCACHE", "GOMAXPROCS", "GOMEMLIMIT"} {
+		if value, ok := os.LookupEnv(key); ok {
+			build.Env = append(build.Env, key+"="+value)
+		}
+	}
+	build.Env = append(build.Env, "GO111MODULE=on", "GOROOT="+runtime.GOROOT(), "GOTOOLCHAIN=local", "GOWORK=off", "GOENV=off", "GOAUTH=off",
+		"GOPROXY=off", "GOSUMDB=off", "GOVCS=*:off", "GOPRIVATE=", "GONOPROXY=", "GONOSUMDB=", "GOTELEMETRY=off",
+		"CGO_ENABLED=0", "GOOS="+runtime.GOOS, "GOARCH="+runtime.GOARCH,
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0")
+	if output, e := build.CombinedOutput(); e != nil {
+		t.Fatalf("build actual native release CLI offline: %v %q", e, output)
+	}
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -389,9 +409,9 @@ func TestNativeReleaseCLI(t *testing.T) {
 		{"native-refusal", args, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command(filepath.Join(runtime.GOROOT(), "bin/go"), append([]string{"run", script}, tc.args...)...)
+			cmd := exec.Command(binary, tc.args...)
 			cmd.Dir = root
-			cmd.Env = append(os.Environ(), "GO111MODULE=off", "GOTOOLCHAIN=local", "GOWORK=off", "GOENV=off", "GOPROXY=off", "GOSUMDB=off", "GOVCS=*:off", "WFCTL_BIN="+opt.tool)
+			cmd.Env = []string{"WFCTL_BIN=" + opt.tool}
 			var out, errout bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &errout
 			e := cmd.Run()
