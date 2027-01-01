@@ -47,8 +47,8 @@ jobs:
           sha256sum --check --strict <<'INPUTS'
           f70a48c7eee8517c21f236abb43d7f0ecd40cfee8ff3f0002dc762e58772f00a  .goreleaser.yaml
           344a55a46e075530ecf9cc0531050199cf5772a3cc9abe95215bb88bd59309f1  scripts/check-build-toolchain.go
-          74d3bbe25fed6b60da15487fdcf4845eb303095e967f78ab34ab0ab435be234b  go.mod
-          64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
+          83c52ec8c88d23fafe82a8ffcd435ea7b66e40a8c053ff53f7d18de1f1620b54  go.mod
+          12594a3ea71b4b1d851f09114132a12aae2e426f8a0573156dbdd00edd221bfc  go.sum
           1d3eeb1ff6ec09fccf9d739160f2424b83093d268ae1c65012fb5a366ea703cd  scripts/check-release-archives.go
           2bf240a883bfc6b9308ec580a2568e56cb6f64212c8180596321da78aea4828b  scripts/check-release-archives_test.go
           61327410997b308a37986dbed8d199b63051f14efd2e4edb4b6b6a42eb3422c5  scripts/check-native-release.go
@@ -116,8 +116,8 @@ jobs:
           sha256sum --check --strict <<'INPUTS'
           f70a48c7eee8517c21f236abb43d7f0ecd40cfee8ff3f0002dc762e58772f00a  .goreleaser.yaml
           344a55a46e075530ecf9cc0531050199cf5772a3cc9abe95215bb88bd59309f1  scripts/check-build-toolchain.go
-          74d3bbe25fed6b60da15487fdcf4845eb303095e967f78ab34ab0ab435be234b  go.mod
-          64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
+          83c52ec8c88d23fafe82a8ffcd435ea7b66e40a8c053ff53f7d18de1f1620b54  go.mod
+          12594a3ea71b4b1d851f09114132a12aae2e426f8a0573156dbdd00edd221bfc  go.sum
           1d3eeb1ff6ec09fccf9d739160f2424b83093d268ae1c65012fb5a366ea703cd  scripts/check-release-archives.go
           2bf240a883bfc6b9308ec580a2568e56cb6f64212c8180596321da78aea4828b  scripts/check-release-archives_test.go
           61327410997b308a37986dbed8d199b63051f14efd2e4edb4b6b6a42eb3422c5  scripts/check-native-release.go
