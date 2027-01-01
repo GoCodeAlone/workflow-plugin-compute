@@ -12,8 +12,8 @@ github.com/GoCodeAlone/modular/modules/eventbus/v2 v2.13.1 h1:HTnvHwEOfRwavuuIn5
 github.com/GoCodeAlone/modular/modules/eventbus/v2 v2.13.1/go.mod h1:GyjKw6ZcITof5iNf2/1D2sUruBkxH5brcUZISeSlFfI=
 github.com/GoCodeAlone/workflow v0.96.1 h1:4yT9l42WLRBrYDzd0ptyNlbo3yEMLhptTB+riRi+iAU=
 github.com/GoCodeAlone/workflow v0.96.1/go.mod h1:64xyB9FoBZ1BfSE0YPRFsdrp0WImcLBCYyNhGZrAnnY=
-github.com/GoCodeAlone/workflow-plugin-compute-core v0.19.0 h1:hZLK4H5ABJK8nG5Ihis7hOuOiTUfi7Wf2xXeFlYDLJo=
-github.com/GoCodeAlone/workflow-plugin-compute-core v0.19.0/go.mod h1:cy4g8c6pUvUIYbPOmNfNKSjkaFQdknT82zWHTO02oMk=
+github.com/GoCodeAlone/workflow-plugin-compute-core v0.20.0 h1:RSqD4b9AmBE6NZqFD84GgqMb5uAH+V2gzXdKoZ1FWqQ=
+github.com/GoCodeAlone/workflow-plugin-compute-core v0.20.0/go.mod h1:cy4g8c6pUvUIYbPOmNfNKSjkaFQdknT82zWHTO02oMk=
 github.com/GoCodeAlone/yaegi v0.17.2 h1:WK6Y6e0t1a6U7r+S2dN3CGWW1PizYD3zO0zneToZPxM=
 github.com/GoCodeAlone/yaegi v0.17.2/go.mod h1:z5Pr6Wse6QJcQvpgxTxzMAevFarH0N37TG88Y9dprx0=
 github.com/IBM/sarama v1.50.3 h1:zpY2iZYmt+z+0Bo3aYF+cD48OBt2hIgiDPZUuZKTXcc=

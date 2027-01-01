@@ -4,7 +4,7 @@ go 1.27.2
 
 require (
 	github.com/GoCodeAlone/workflow v0.96.1
-	github.com/GoCodeAlone/workflow-plugin-compute-core v0.19.0
+	github.com/GoCodeAlone/workflow-plugin-compute-core v0.20.0
 )
 
 require (
