@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -138,5 +140,45 @@ func TestPublicComputeCompilerSelection(t *testing.T) {
 		if !strings.Contains(step, marker) {
 			t.Errorf("missing public setup contract assertion %q", marker)
 		}
+	}
+}
+
+func TestQualificationLockAnchors(t *testing.T) {
+	want := map[string]string{}
+	for _, name := range []string{"go.mod", "go.sum"} {
+		want[name] = fmt.Sprintf("%x", sha256.Sum256([]byte(readBuildConfig(t, name))))
+	}
+	for _, workflow := range []string{"archive-qualification", "tag-qualification"} {
+		t.Run(workflow, func(t *testing.T) {
+			config := readBuildConfig(t, ".github/workflows/"+workflow+".yml")
+			blocks := strings.Split(config, "\n          sha256sum --check --strict <<'INPUTS'\n")[1:]
+			if len(blocks) != 2 {
+				t.Fatalf("expected pre-build and post-build input checksum lists, got %d", len(blocks))
+			}
+			for i, block := range blocks {
+				rows, _, ok := strings.Cut(block, "\n          INPUTS\n")
+				if !ok {
+					t.Fatalf("checksum list %d has no terminator", i+1)
+				}
+				seen := map[string]int{}
+				for _, row := range strings.Split(rows, "\n") {
+					fields := strings.Fields(row)
+					if len(fields) != 2 {
+						t.Fatalf("malformed checksum row in list %d", i+1)
+					}
+					if expected, ok := want[fields[1]]; ok {
+						seen[fields[1]]++
+						if fields[0] != expected {
+							t.Errorf("checksum list %d: stale %s anchor", i+1, fields[1])
+						}
+					}
+				}
+				for name := range want {
+					if seen[name] != 1 {
+						t.Errorf("checksum list %d: expected one %s anchor, got %d", i+1, name, seen[name])
+					}
+				}
+			}
+		})
 	}
 }
