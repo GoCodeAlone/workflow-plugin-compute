@@ -60,10 +60,10 @@ jobs:
           64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
           4bab12314beb126e5733dcb147d54b2b11d90eba81aa1ccea4c2463f2e943fd3  scripts/check-release-archives.go
           15273f58d0def15a4e1f3f67c5eeaa774c73a737e45d2fa9e34ad0e551991b49  scripts/check-release-archives_test.go
-          fafbf465d1e8339d98af9dc72ec2fbadbd93311bff15bc2de746c03f30dae168  scripts/check-native-release.go
-          0c931e3bff1befaff0a017ef12ecad64a5a857b3aaeef7448fe8d6e10400234a  scripts/check-native-release_test.go
-          29aabc7c5f7da7b8ce5018d676716a55fa3e02a680c2907a7fab92107b6aa98f  scripts/qualify-tag-archives.go
-          41f0ad2206ea3fd8114b186367852e6d4d7d2977d7e189ae7f013fc12751bcd6  scripts/qualify-tag-archives_test.go
+          b715ce5c614edfac31964fc747aa591f8aced7367d3cc2ef57ba7b360ac90bd2  scripts/check-native-release.go
+          b9efed568d38df9dbe3b675b5469aa5282c63839d3c7d317d3027474d58c7e1a  scripts/check-native-release_test.go
+          a32317969f00b95722dcde7cf9dbd1dc33685419ee4f74faa351869637bb7fca  scripts/qualify-tag-archives.go
+          3e7c025e0a0852ec551f05754aaf13031927db784bb234c444b2c3cc41b59aba  scripts/qualify-tag-archives_test.go
           9c1ce84cca15098821f4597fcc7fda12a65bcaffce47e31636f43516f51af083  scripts/install-release-engine.sh
           3b01467f6689213350af39ec8130eb9fd918531cd981bff4df5387197edd43f1  scripts/acquire-release-engine.go
           29326b4c3aa34e344358787465ebab1a7b23d89b380378c1b981e5f902772a8f  scripts/acquire-release-engine_test.go
@@ -136,10 +136,10 @@ jobs:
           64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
           4bab12314beb126e5733dcb147d54b2b11d90eba81aa1ccea4c2463f2e943fd3  scripts/check-release-archives.go
           15273f58d0def15a4e1f3f67c5eeaa774c73a737e45d2fa9e34ad0e551991b49  scripts/check-release-archives_test.go
-          fafbf465d1e8339d98af9dc72ec2fbadbd93311bff15bc2de746c03f30dae168  scripts/check-native-release.go
-          0c931e3bff1befaff0a017ef12ecad64a5a857b3aaeef7448fe8d6e10400234a  scripts/check-native-release_test.go
-          29aabc7c5f7da7b8ce5018d676716a55fa3e02a680c2907a7fab92107b6aa98f  scripts/qualify-tag-archives.go
-          41f0ad2206ea3fd8114b186367852e6d4d7d2977d7e189ae7f013fc12751bcd6  scripts/qualify-tag-archives_test.go
+          b715ce5c614edfac31964fc747aa591f8aced7367d3cc2ef57ba7b360ac90bd2  scripts/check-native-release.go
+          b9efed568d38df9dbe3b675b5469aa5282c63839d3c7d317d3027474d58c7e1a  scripts/check-native-release_test.go
+          a32317969f00b95722dcde7cf9dbd1dc33685419ee4f74faa351869637bb7fca  scripts/qualify-tag-archives.go
+          3e7c025e0a0852ec551f05754aaf13031927db784bb234c444b2c3cc41b59aba  scripts/qualify-tag-archives_test.go
           9c1ce84cca15098821f4597fcc7fda12a65bcaffce47e31636f43516f51af083  scripts/install-release-engine.sh
           3b01467f6689213350af39ec8130eb9fd918531cd981bff4df5387197edd43f1  scripts/acquire-release-engine.go
           29326b4c3aa34e344358787465ebab1a7b23d89b380378c1b981e5f902772a8f  scripts/acquire-release-engine_test.go

@@ -173,7 +173,24 @@ func tagNativeDiagnostic(source string, env []string) string {
 	if d.Cleanup == "failed" {
 		cleanupPhases := map[string]bool{"identity": true, "owner": true, "path": true, "privacy": true, "remove": true, "repair": true, "remaining": true, "close": true, "unclassified": true}
 		cleanupReasons := map[string]bool{"mismatch": true, "permission-denied": true, "operation-not-permitted": true, "not-found": true, "not-empty": true, "busy": true, "cross-device": true, "symlink-refused": true, "unsupported": true, "io": true, "closed": true, "invalid": true, "other": true}
-		if !cleanupPhases[d.CleanupPhase] || !cleanupReasons[d.CleanupReason] ||
+		repairReasons := map[string]bool{
+			"repair-path-platform":       true,
+			"repair-root-custody":        true,
+			"repair-root-identity":       true,
+			"repair-depth-budget":        true,
+			"repair-entry-budget":        true,
+			"repair-child-name":          true,
+			"repair-foreign-child":       true,
+			"repair-directory-budget":    true,
+			"repair-directory-mode":      true,
+			"repair-child-identity":      true,
+			"repair-change-budget":       true,
+			"repair-candidate-identity":  true,
+			"repair-candidate-pre-chmod": true,
+			"repair-permission-readback": true,
+		}
+		if !cleanupPhases[d.CleanupPhase] || (!cleanupReasons[d.CleanupReason] && !(d.CleanupPhase == "repair" && repairReasons[d.CleanupReason])) ||
+			(d.CleanupPhase == "repair" && (d.PrimaryPhase != "none" || d.VerifierResult != "exited" || !d.Joined || d.Exit == nil || *d.Exit != 0)) ||
 			(d.CleanupPhase == "privacy" && d.CleanupReason != "mismatch") ||
 			((d.CleanupPhase == "remove" || d.CleanupPhase == "close" || d.CleanupPhase == "unclassified") && d.CleanupReason == "mismatch") {
 			return unusable

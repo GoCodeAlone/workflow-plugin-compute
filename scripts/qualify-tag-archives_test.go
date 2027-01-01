@@ -590,6 +590,24 @@ func TestTagCleanupPhaseWire(t *testing.T) {
 		{"valid", "", "", `"observation":"refused"`},
 		{"valid-remove-permission", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"remove","cleanup_reason":"permission-denied"`, `"observation":"refused"`},
 		{"valid-repair-cross-mount", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"cross-device"`, `"observation":"refused"`},
+		{"valid-repair-path-platform", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-path-platform"`, `"observation":"refused"`},
+		{"valid-repair-root-custody", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-root-custody"`, `"observation":"refused"`},
+		{"valid-repair-root-identity", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-root-identity"`, `"observation":"refused"`},
+		{"valid-repair-depth-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-depth-budget"`, `"observation":"refused"`},
+		{"valid-repair-entry-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-entry-budget"`, `"observation":"refused"`},
+		{"valid-repair-child-name", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-child-name"`, `"observation":"refused"`},
+		{"valid-repair-foreign-child", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-foreign-child"`, `"observation":"refused"`},
+		{"valid-repair-directory-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget"`, `"observation":"refused"`},
+		{"valid-repair-directory-mode", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-mode"`, `"observation":"refused"`},
+		{"valid-repair-child-identity", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-child-identity"`, `"observation":"refused"`},
+		{"valid-repair-change-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-change-budget"`, `"observation":"refused"`},
+		{"valid-repair-candidate-identity", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-candidate-identity"`, `"observation":"refused"`},
+		{"valid-repair-candidate-pre-chmod", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-candidate-pre-chmod"`, `"observation":"refused"`},
+		{"valid-repair-permission-readback", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-permission-readback"`, `"observation":"refused"`},
+		{"repair-reason-in-remove", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"remove","cleanup_reason":"repair-directory-mode"`, `"observation":"unusable"`},
+		{"unknown-repair-reason", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-inert-private"`, `"observation":"unusable"`},
+		{"repair-verifier-failed", `"primary_phase":"none","verifier_result":"exited","joined":true,"exit":0,"cleanup":"failed","cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"primary_phase":"verifier","verifier_result":"exited","joined":true,"exit":1,"cleanup":"failed","cleanup_phase":"repair","cleanup_reason":"repair-directory-mode"`, `"observation":"unusable"`},
+		{"repair-verifier-unstarted", `"primary_phase":"none","verifier_result":"exited","joined":true,"exit":0,"cleanup":"failed","cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"primary_phase":"verifier","verifier_result":"not-started","joined":false,"cleanup":"failed","cleanup_phase":"repair","cleanup_reason":"repair-directory-mode"`, `"observation":"unusable"`},
 		{"unknown-phase", "privacy", "inert-private-phase", `"observation":"unusable"`},
 		{"unknown-reason", "mismatch", "inert-private-reason", `"observation":"unusable"`},
 		{"missing-phase", `,"cleanup_phase":"privacy"`, "", `"observation":"unusable"`},
@@ -648,5 +666,37 @@ func TestTagCleanupPhaseProducerCrossing(t *testing.T) {
 	_, e = runTagChild(t.TempDir(), []string{"PATH=/usr/bin:/bin", "NATIVE_CHECK_RECEIPT=" + receipt}, []string{"/bin/sh", "-c", "exit 1"})
 	if e == nil || !strings.Contains(e.Error(), `"observation":"refused"`) || !strings.Contains(e.Error(), `"cleanup_phase":"privacy"`) || !strings.Contains(e.Error(), `"cleanup_reason":"mismatch"`) {
 		t.Fatal("actual cleanup phase did not cross strict consumer")
+	}
+}
+
+func TestTagRepairSemanticProducerCrossing(t *testing.T) {
+	argv := []string{filepath.Join(runtime.GOROOT(), "bin/go"), "test", "-v", "-count=1", "-p=1", "-timeout=30s", "-run", "^TestNativeRepairModeDiagnosticProducer$", "check-native-release.go", "check-native-release_test.go"}
+	b, e := runTagChild(".", os.Environ(), argv)
+	if e != nil {
+		t.Fatal("actual repair semantic reason producer fixture failed")
+	}
+	var wire string
+	for _, line := range strings.Split(string(b), "\n") {
+		if _, v, ok := strings.Cut(line, "NATIVE_REPAIR_REASON_FIXTURE:"); ok {
+			if wire != "" {
+				t.Fatal("ambiguous repair semantic reason fixture")
+			}
+			wire = v
+		}
+	}
+	if wire == "" {
+		t.Fatal("actual repair semantic reason producer not observed")
+	}
+	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	receipt := filepath.Join(dir, "native.json")
+	if e := os.WriteFile(receipt+".status", []byte(wire), 0600); e != nil {
+		t.Fatal(e)
+	}
+	_, e = runTagChild(t.TempDir(), []string{"PATH=/usr/bin:/bin", "NATIVE_CHECK_RECEIPT=" + receipt}, []string{"/bin/sh", "-c", "exit 1"})
+	if e == nil || !strings.Contains(e.Error(), `"observation":"refused"`) || !strings.Contains(e.Error(), `"cleanup_phase":"repair"`) || !strings.Contains(e.Error(), `"cleanup_reason":"repair-directory-mode"`) {
+		t.Fatal("actual repair semantic reason did not cross strict consumer")
 	}
 }

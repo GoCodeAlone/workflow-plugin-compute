@@ -318,7 +318,7 @@ func checkNativeRelease(root string, args []string, opt nativeCheckOptions) (res
 	}
 	cmd := exec.Command(opt.tool, "plugin", "verify-capabilities", "--binary", artifact, root)
 	cmd.Dir = root
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + tmp, "LANG=C", "LC_ALL=C", "WFCTL_DIFFCACHE=:memory:", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + tmp, "LANG=C", "LC_ALL=C", "WFCTL_DIFFCACHE=:memory:", "WFCTL_NO_UPDATE_CHECK=1", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
 	// No raw plugin output or inherited stdin: only fixed gate diagnostics.
 	var reported nativeReportedOutput
 	cmd.Stdout, cmd.Stderr = io.Discard, &reported
@@ -634,8 +634,106 @@ func nativeCleanupFacts(err error) (string, string) {
 	return "unclassified", nativeCleanupReason(err)
 }
 
+// A repair semantic refusal is a closed typed error, independent of its
+// local error text or wrapped filesystem errors. Only repair-phase diagnostics
+// may project these reasons to the qualification reader.
+type nativeRepairRefusal uint8
+
+const (
+	nativeRepairPathPlatform nativeRepairRefusal = iota + 1
+	nativeRepairRootCustody
+	nativeRepairRootIdentity
+	nativeRepairDepthBudget
+	nativeRepairEntryBudget
+	nativeRepairChildName
+	nativeRepairForeignChild
+	nativeRepairDirectoryBudget
+	nativeRepairDirectoryMode
+	nativeRepairChildIdentity
+	nativeRepairChangeBudget
+	nativeRepairCandidateIdentity
+	nativeRepairCandidatePreChmod
+	nativeRepairReadback
+)
+
+func (r nativeRepairRefusal) Error() string {
+	switch r {
+	case nativeRepairPathPlatform:
+		return "native permission recovery path or platform refused"
+	case nativeRepairRootCustody:
+		return "native recovery root custody refused"
+	case nativeRepairRootIdentity:
+		return "native recovery root identity/privacy changed"
+	case nativeRepairDepthBudget:
+		return "native recovery depth budget exceeded"
+	case nativeRepairEntryBudget:
+		return "native recovery entry budget exceeded"
+	case nativeRepairChildName:
+		return "native recovery child name refused"
+	case nativeRepairForeignChild:
+		return "native recovery foreign child refused"
+	case nativeRepairDirectoryBudget:
+		return "native recovery directory policy/budget refused"
+	case nativeRepairDirectoryMode:
+		return "native recovery directory policy/budget refused"
+	case nativeRepairChildIdentity:
+		return "native recovery child identity changed"
+	case nativeRepairChangeBudget:
+		return "native recovery change budget exceeded"
+	case nativeRepairCandidateIdentity:
+		return "native recovery candidate changed"
+	case nativeRepairCandidatePreChmod:
+		return "native recovery candidate changed before chmod"
+	case nativeRepairReadback:
+		return "native recovery permission readback unproved"
+	default:
+		return "native permission recovery refused"
+	}
+}
+
+func nativeRepairReason(err error) string {
+	var refusal nativeRepairRefusal
+	if errors.As(err, &refusal) {
+		switch refusal {
+		case nativeRepairPathPlatform:
+			return "repair-path-platform"
+		case nativeRepairRootCustody:
+			return "repair-root-custody"
+		case nativeRepairRootIdentity:
+			return "repair-root-identity"
+		case nativeRepairDepthBudget:
+			return "repair-depth-budget"
+		case nativeRepairEntryBudget:
+			return "repair-entry-budget"
+		case nativeRepairChildName:
+			return "repair-child-name"
+		case nativeRepairForeignChild:
+			return "repair-foreign-child"
+		case nativeRepairDirectoryBudget:
+			return "repair-directory-budget"
+		case nativeRepairDirectoryMode:
+			return "repair-directory-mode"
+		case nativeRepairChildIdentity:
+			return "repair-child-identity"
+		case nativeRepairChangeBudget:
+			return "repair-change-budget"
+		case nativeRepairCandidateIdentity:
+			return "repair-candidate-identity"
+		case nativeRepairCandidatePreChmod:
+			return "repair-candidate-pre-chmod"
+		case nativeRepairReadback:
+			return "repair-permission-readback"
+		}
+	}
+	return nativeCleanupReason(err)
+}
+
 func nativeCleanupAt(phase string, observed, cause error) error {
-	return &nativeCleanupFailure{phase: phase, reason: nativeCleanupReason(observed), cause: cause}
+	reason := nativeCleanupReason(observed)
+	if phase == "repair" {
+		reason = nativeRepairReason(observed)
+	}
+	return &nativeCleanupFailure{phase: phase, reason: reason, cause: cause}
 }
 
 // The only production caller authorizes recovery after the trusted native
@@ -653,7 +751,7 @@ const (
 
 func nativeRepairOpen(parent *os.File, rel string, flags int) (*os.File, error) {
 	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || rel == "." || !filepath.IsLocal(rel) || filepath.Clean(rel) != rel {
-		return nil, errors.New("native permission recovery path or platform refused")
+		return nil, nativeRepairPathPlatform
 	}
 	fd, e := unix.Openat2(int(parent.Fd()), rel, &unix.OpenHow{
 		Flags:   uint64(flags | unix.O_CLOEXEC | unix.O_NOFOLLOW),
@@ -696,7 +794,7 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 	defer func() { err = errors.Join(err, root.Close()) }()
 	rootInfo, e := root.Stat()
 	if e != nil || !os.SameFile(w.identity, rootInfo) || nativePrivateDirectory(rootInfo, os.Geteuid()) != nil {
-		return 0, errors.New("native recovery root custody refused")
+		return 0, nativeRepairRootCustody
 	}
 	checkRoot := func() error {
 		anchored, e := w.parent.Lstat(w.name)
@@ -704,7 +802,7 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 		current, c := root.Stat()
 		if e != nil || p != nil || c != nil || !os.SameFile(rootInfo, anchored) || !os.SameFile(rootInfo, named) ||
 			!os.SameFile(rootInfo, current) || nativePrivateDirectory(current, os.Geteuid()) != nil {
-			return errors.New("native recovery root identity/privacy changed")
+			return nativeRepairRootIdentity
 		}
 		return nil
 	}
@@ -722,7 +820,7 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 	var visit func(*os.File, string, int) error
 	visit = func(dir *os.File, rel string, depth int) error {
 		if depth > nativeRepairMaxDepth {
-			return errors.New("native recovery depth budget exceeded")
+			return nativeRepairDepthBudget
 		}
 		for {
 			batch, readErr := dir.ReadDir(128)
@@ -732,11 +830,11 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 			for _, entry := range batch {
 				entries++
 				if entries > nativeRepairMaxEntries {
-					return errors.New("native recovery entry budget exceeded")
+					return nativeRepairEntryBudget
 				}
 				name := entry.Name()
 				if name == "." || name == ".." || filepath.Base(name) != name || !filepath.IsLocal(name) {
-					return errors.New("native recovery child name refused")
+					return nativeRepairChildName
 				}
 				// O_PATH never opens file/device contents. With O_NOFOLLOW the
 				// final symlink is held as a leaf, never traversed or changed.
@@ -750,16 +848,18 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 					return errors.Join(statErr, closeErr)
 				}
 				if !nativeRepairOwned(info, rootInfo) {
-					return errors.New("native recovery foreign child refused")
+					return nativeRepairForeignChild
 				}
 				if !info.IsDir() {
 					continue
 				}
 				dirs++
 				mode := info.Mode()
-				if dirs > nativeRepairMaxDirs || mode.Perm()&0500 != 0500 ||
-					mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
-					return errors.New("native recovery directory policy/budget refused")
+				if dirs > nativeRepairMaxDirs {
+					return nativeRepairDirectoryBudget
+				}
+				if mode.Perm()&0500 != 0500 || mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+					return nativeRepairDirectoryMode
 				}
 				child, e := nativeRepairOpen(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK)
 				if e != nil {
@@ -767,13 +867,13 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 				}
 				heldInfo, statErr := child.Stat()
 				if statErr != nil || !os.SameFile(info, heldInfo) || !nativeRepairOwned(heldInfo, rootInfo) || info.Mode() != heldInfo.Mode() {
-					return errors.Join(errors.New("native recovery child identity changed"), statErr, child.Close())
+					return errors.Join(nativeRepairChildIdentity, statErr, child.Close())
 				}
 				childRel := filepath.Join(rel, name)
 				keep := mode.Perm()&0200 == 0
 				if keep {
 					if len(candidates) >= nativeRepairMaxChanges {
-						return errors.Join(errors.New("native recovery change budget exceeded"), child.Close())
+						return errors.Join(nativeRepairChangeBudget, child.Close())
 					}
 					candidates = append(candidates, nativeRepairCandidate{childRel, child, heldInfo})
 				}
@@ -808,7 +908,7 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 		closeErr := current.Close()
 		if statErr != nil || closeErr != nil || !os.SameFile(candidate.identity, info) ||
 			!nativeRepairOwned(info, rootInfo) || info.Mode() != candidate.identity.Mode() {
-			return 0, errors.Join(errors.New("native recovery candidate changed"), statErr, closeErr)
+			return 0, errors.Join(nativeRepairCandidateIdentity, statErr, closeErr)
 		}
 	}
 	for _, candidate := range candidates {
@@ -825,7 +925,7 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 		info, statErr := current.Stat()
 		if statErr != nil || !os.SameFile(candidate.identity, info) || !nativeRepairOwned(info, rootInfo) ||
 			info.Mode() != candidate.identity.Mode() {
-			return count, errors.Join(errors.New("native recovery candidate changed before chmod"), statErr, current.Close())
+			return count, errors.Join(nativeRepairCandidatePreChmod, statErr, current.Close())
 		}
 		mode := candidate.identity.Mode().Perm() | 0200
 		if e = current.Chmod(mode); e != nil {
@@ -834,7 +934,7 @@ func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) 
 		info, statErr = current.Stat()
 		closeErr := current.Close()
 		if statErr != nil || closeErr != nil || !os.SameFile(candidate.identity, info) || !nativeRepairOwned(info, rootInfo) || info.Mode().Perm() != mode {
-			return count, errors.Join(errors.New("native recovery permission readback unproved"), statErr, closeErr)
+			return count, errors.Join(nativeRepairReadback, statErr, closeErr)
 		}
 		count++
 	}
