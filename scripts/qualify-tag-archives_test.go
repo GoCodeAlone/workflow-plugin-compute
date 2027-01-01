@@ -283,7 +283,7 @@ func TestTagQualificationCLIRefusals(t *testing.T) {
 			exit, ok := e.(*exec.ExitError)
 			want := "qualification paths must be canonical/absolute"
 			if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-				want = "requires local Go1.27.4 linux/amd64"
+				want = "requires local Go1.27.5 linux/amd64"
 			}
 			if cred {
 				want = "credential/tag override environment refused"

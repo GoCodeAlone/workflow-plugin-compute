@@ -19,8 +19,8 @@ func TestBuildCompilerPins(t *testing.T) {
 	for _, name := range []string{"build", "release"} {
 		t.Run(name, func(t *testing.T) {
 			config := readBuildConfig(t, ".github/workflows/"+name+".yml")
-			if strings.Contains(config, "go-version-file:") || strings.Count(config, "go-version: '1.27.4'") != 1 {
-				t.Error("build compiler must be exactly Go 1.27.4 independently of the library floor")
+			if strings.Contains(config, "go-version-file:") || strings.Count(config, "go-version: '1.27.5'") != 1 {
+				t.Error("build compiler must be exactly Go 1.27.5 independently of the library floor")
 			}
 			job := config[strings.Index(config, "jobs:"):]
 			steps := strings.Index(job, "    steps:")

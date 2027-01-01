@@ -32,7 +32,7 @@ import (
 const (
 	archivePlugin   = "workflow-plugin-compute"
 	archiveModule   = "github.com/GoCodeAlone/" + archivePlugin
-	archiveCompiler = "go1.27.4"
+	archiveCompiler = "go1.27.5"
 	maxBinary       = 128 << 20
 	maxManifest     = 64 << 10
 	maxMetadata     = 1 << 20

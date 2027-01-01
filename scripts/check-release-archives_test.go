@@ -65,7 +65,7 @@ func workflowContract(b string) bool {
 	for _, required := range []string{
 		"  pull_request:\n", "    branches: [main, master]", "  contents: read\n",
 		"github.event.pull_request.head.repo.full_name == github.repository",
-		"persist-credentials: false", "cache: false", "go-version: '1.27.4'",
+		"persist-credentials: false", "cache: false", "go-version: '1.27.5'",
 		"actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
 		"actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16",
 		"goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de",
@@ -148,7 +148,8 @@ func TestArchiveWorkflowRefusals(t *testing.T) {
 		{"write", "contents: read", "contents: write"},
 		{"implicit-config", "check --config=.goreleaser.yaml", "check"},
 		{"publish", "--skip=publish,sign", "--skip=sign"},
-		{"old-compiler", "go-version: '1.27.4'", "go-version: '1.26.11'"},
+		{"old-compiler", "go-version: '1.27.5'", "go-version: '1.26.11'"},
+		{"previous-patch", "go-version: '1.27.5'", "go-version: '1.27.4'"},
 		{"old-engine", "version: v2.20.3", "version: v2.16.0"},
 		{"old-engine-guard", "v?2[.]20[.]3", "v?2[.]16[.]0"},
 		{"mutable-action", "actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16", "actions/setup-go@v6"},
@@ -331,7 +332,7 @@ func TestManifestBinding(t *testing.T) {
 }
 
 func fixtureInfo() *debug.BuildInfo {
-	return &debug.BuildInfo{GoVersion: "go1.27.4", Path: "github.com/GoCodeAlone/workflow-plugin-compute/cmd/workflow-plugin-compute", Main: debug.Module{Path: "github.com/GoCodeAlone/workflow-plugin-compute"}, Settings: []debug.BuildSetting{
+	return &debug.BuildInfo{GoVersion: "go1.27.5", Path: "github.com/GoCodeAlone/workflow-plugin-compute/cmd/workflow-plugin-compute", Main: debug.Module{Path: "github.com/GoCodeAlone/workflow-plugin-compute"}, Settings: []debug.BuildSetting{
 		{Key: "GOOS", Value: "linux"}, {Key: "GOARCH", Value: "amd64"}, {Key: "CGO_ENABLED", Value: "0"},
 		{Key: "vcs", Value: "git"}, {Key: "vcs.revision", Value: strings.Repeat("a", 40)}, {Key: "vcs.modified", Value: "true"},
 		{Key: "-ldflags", Value: "-s -w -X github.com/GoCodeAlone/workflow-plugin-compute/internal.Version=0.1.15-SNAPSHOT-aaaaaaa"},
@@ -349,6 +350,7 @@ func TestBuildMetadataBinding(t *testing.T) {
 		edit func(*debug.BuildInfo)
 	}{
 		{"compiler", func(i *debug.BuildInfo) { i.GoVersion = "go1.26.11" }},
+		{"previous-patch", func(i *debug.BuildInfo) { i.GoVersion = "go1.27.4" }},
 		{"command", func(i *debug.BuildInfo) { i.Path = "example.invalid/other" }},
 		{"module", func(i *debug.BuildInfo) { i.Main.Path = "example.invalid/other" }},
 		{"missing-vcs", func(i *debug.BuildInfo) { i.Settings = i.Settings[:3] }},
@@ -696,7 +698,7 @@ func TestArchiveReceiptPrivacy(t *testing.T) {
 	if e = json.Unmarshal(b, &decoded); e != nil || decoded.BuildInfo == nil {
 		t.Fatal("public build facts missing")
 	}
-	if decoded.BuildInfo.GoVersion != "go1.27.4" || decoded.BuildInfo.Path != archiveModule+"/cmd/"+archivePlugin || decoded.BuildInfo.Main.Path != archiveModule {
+	if decoded.BuildInfo.GoVersion != "go1.27.5" || decoded.BuildInfo.Path != archiveModule+"/cmd/"+archivePlugin || decoded.BuildInfo.Main.Path != archiveModule {
 		t.Fatal("required public compiler/command/module facts lost")
 	}
 	want := map[string]string{"GOOS": "linux", "GOARCH": "amd64", "CGO_ENABLED": "0", "vcs": "git", "vcs.revision": strings.Repeat("a", 40), "vcs.modified": "true"}

@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: false
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
@@ -46,15 +46,15 @@ jobs:
           # Update these anchors together only after reviewing the affected bytes.
           sha256sum --check --strict <<'INPUTS'
           f70a48c7eee8517c21f236abb43d7f0ecd40cfee8ff3f0002dc762e58772f00a  .goreleaser.yaml
-          68afa214265e8668c77bdd63db95f60e987d7f7cd82bb3df7d82a25618d4e732  scripts/check-build-toolchain.go
+          344a55a46e075530ecf9cc0531050199cf5772a3cc9abe95215bb88bd59309f1  scripts/check-build-toolchain.go
           74d3bbe25fed6b60da15487fdcf4845eb303095e967f78ab34ab0ab435be234b  go.mod
           64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
-          4bab12314beb126e5733dcb147d54b2b11d90eba81aa1ccea4c2463f2e943fd3  scripts/check-release-archives.go
-          15273f58d0def15a4e1f3f67c5eeaa774c73a737e45d2fa9e34ad0e551991b49  scripts/check-release-archives_test.go
+          1d3eeb1ff6ec09fccf9d739160f2424b83093d268ae1c65012fb5a366ea703cd  scripts/check-release-archives.go
+          2bf240a883bfc6b9308ec580a2568e56cb6f64212c8180596321da78aea4828b  scripts/check-release-archives_test.go
           61327410997b308a37986dbed8d199b63051f14efd2e4edb4b6b6a42eb3422c5  scripts/check-native-release.go
           f1417c589e51bc27183b32aca01726815097eaf1368580c9358f0ba43288b9ba  scripts/check-native-release_test.go
           INPUTS
-          test "$(go version)" = 'go version go1.27.4 linux/amd64'
+          test "$(go version)" = 'go version go1.27.5 linux/amd64'
           ENGINE_BIN="$(command -v goreleaser)"
           verify_engine() {
             case "$ENGINE_BIN" in /*) ;; *) return 1 ;; esac
@@ -115,11 +115,11 @@ jobs:
           # Actual archives remain on the disposable runner. No upload step.
           sha256sum --check --strict <<'INPUTS'
           f70a48c7eee8517c21f236abb43d7f0ecd40cfee8ff3f0002dc762e58772f00a  .goreleaser.yaml
-          68afa214265e8668c77bdd63db95f60e987d7f7cd82bb3df7d82a25618d4e732  scripts/check-build-toolchain.go
+          344a55a46e075530ecf9cc0531050199cf5772a3cc9abe95215bb88bd59309f1  scripts/check-build-toolchain.go
           74d3bbe25fed6b60da15487fdcf4845eb303095e967f78ab34ab0ab435be234b  go.mod
           64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
-          4bab12314beb126e5733dcb147d54b2b11d90eba81aa1ccea4c2463f2e943fd3  scripts/check-release-archives.go
-          15273f58d0def15a4e1f3f67c5eeaa774c73a737e45d2fa9e34ad0e551991b49  scripts/check-release-archives_test.go
+          1d3eeb1ff6ec09fccf9d739160f2424b83093d268ae1c65012fb5a366ea703cd  scripts/check-release-archives.go
+          2bf240a883bfc6b9308ec580a2568e56cb6f64212c8180596321da78aea4828b  scripts/check-release-archives_test.go
           61327410997b308a37986dbed8d199b63051f14efd2e4edb4b6b6a42eb3422c5  scripts/check-native-release.go
           f1417c589e51bc27183b32aca01726815097eaf1368580c9358f0ba43288b9ba  scripts/check-native-release_test.go
           INPUTS
