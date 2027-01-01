@@ -983,6 +983,9 @@ func TestNativeCleanupFacts(t *testing.T) {
 		{syscall.ENOENT, "not-found"},
 		{syscall.ENOTEMPTY, "not-empty"},
 		{syscall.EBUSY, "busy"},
+		{syscall.EXDEV, "cross-device"},
+		{syscall.ELOOP, "symlink-refused"},
+		{syscall.ENOSYS, "unsupported"},
 		{syscall.EIO, "io"},
 		{os.ErrClosed, "closed"},
 		{os.ErrInvalid, "invalid"},
@@ -1047,4 +1050,259 @@ func TestNativeCleanupPhaseProducer(t *testing.T) {
 		t.Fatal("actual closed cleanup diagnostic missing or leaked path")
 	}
 	t.Logf("NATIVE_CLEANUP_PHASE_FIXTURE:%s", b)
+}
+
+func TestNativeWorkspaceRestrictiveOwnedDirectoryCleanup(t *testing.T) {
+	parent := nativeOwnedTestParent(t)
+	w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	nested := filepath.Join(w.path, "owned-cache")
+	if e = os.Mkdir(nested, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(nested, "owned-file"), []byte("inert residue"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	identity, e := os.Lstat(nested)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// A failed real cleanup must leave only our fixture; restore just this
+	// identity before test parent teardown so the RED case does not leak.
+	t.Cleanup(func() {
+		current, err := os.Lstat(nested)
+		if os.IsNotExist(err) {
+			return
+		}
+		if err != nil || !os.SameFile(identity, current) {
+			t.Error("owned fixture identity changed; restore refused")
+			return
+		}
+		if err = os.Chmod(nested, 0700); err != nil {
+			t.Error("owned fixture restore failed")
+		}
+	})
+	if e = os.Chmod(nested, 0500); e != nil {
+		t.Fatal(e)
+	}
+	if e = w.cleanup(); !errors.Is(e, syscall.EACCES) {
+		t.Fatalf("ordinary cleanup must retain unauthorized restrictive residue: %v", e)
+	}
+	current, e := os.Lstat(nested)
+	if e != nil || !os.SameFile(identity, current) || current.Mode().Perm() != 0500 {
+		t.Fatal("ordinary cleanup changed the unauthorized restrictive directory")
+	}
+}
+
+func TestNativeWorkspaceRepairScope(t *testing.T) {
+	parent := nativeOwnedTestParent(t)
+	w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	sibling := filepath.Join(parent, "sibling")
+	if e = os.Mkdir(sibling, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(sibling, "keep"), []byte("preserve external sibling"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Chmod(sibling, 0500); e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sibling, 0700) })
+	if e = os.Symlink(sibling, filepath.Join(w.path, "link")); e != nil {
+		t.Fatal(e)
+	}
+	nested := filepath.Join(w.path, "cache")
+	if e = os.Mkdir(nested, 0500); e != nil {
+		t.Fatal(e)
+	}
+	if count, e := w.repairRestrictiveDirectories(); e != nil || count != 1 {
+		t.Fatalf("actual owned directory repair missing: %d %v", count, e)
+	}
+	inside, e := os.Lstat(nested)
+	outside, outsideErr := os.Lstat(sibling)
+	if e != nil || outsideErr != nil || inside.Mode().Perm() != 0700 || outside.Mode().Perm() != 0500 {
+		t.Fatal("repair widened wrong permissions or followed symlink")
+	}
+	if count, e := w.repairRestrictiveDirectories(); e != nil || count != 0 {
+		t.Fatal("already writable workspace triggered a repair")
+	}
+	if e = w.cleanup(); e != nil {
+		t.Fatal(e)
+	}
+	b, e := os.ReadFile(filepath.Join(sibling, "keep"))
+	if e != nil || string(b) != "preserve external sibling" {
+		t.Fatal("cleanup touched symlink target")
+	}
+}
+
+func TestNativeWorkspaceRepairBudgetRefusesWithoutMutation(t *testing.T) {
+	parent := nativeOwnedTestParent(t)
+	w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	restrictive := filepath.Join(w.path, "cache")
+	if e = os.Mkdir(restrictive, 0500); e != nil {
+		t.Fatal(e)
+	}
+	path := w.path
+	for range nativeRepairMaxDepth + 1 {
+		path = filepath.Join(path, "d")
+		if e = os.Mkdir(path, 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	count, e := w.repairRestrictiveDirectories()
+	info, statErr := os.Lstat(restrictive)
+	if e == nil || count != 0 || statErr != nil || info.Mode().Perm() != 0500 {
+		t.Fatal("failed bounded census changed a directory")
+	}
+	if e = os.Chmod(restrictive, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = w.cleanup(); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestNativeWorkspaceRepairIdentityRefusal(t *testing.T) {
+	parent := nativeOwnedTestParent(t)
+	w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = w.parent.Rename(w.name, w.name+"-retained"); e != nil {
+		t.Fatal(e)
+	}
+	if e = w.parent.Mkdir(w.name, 0700); e != nil {
+		t.Fatal(e)
+	}
+	replacement := filepath.Join(w.path, "cache")
+	if e = os.Mkdir(replacement, 0500); e != nil {
+		t.Fatal(e)
+	}
+	count, e := w.repairRestrictiveDirectories()
+	info, statErr := os.Lstat(replacement)
+	if e == nil || count != 0 || statErr != nil || info.Mode().Perm() != 0500 {
+		t.Fatal("repair touched replacement workspace")
+	}
+	if e = w.cleanup(); e == nil {
+		t.Fatal("cleanup removed replacement workspace")
+	}
+}
+
+func TestNativePermissionRepairRequiresJoinedSuccess(t *testing.T) {
+	for _, scenario := range []string{"joined-success", "joined-failure", "unstarted", "partial-init", "postcheck-failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, args, opt := nativeFixture(t)
+			parent := nativeOwnedTestParent(t)
+			receiptParent := t.TempDir()
+			if e := os.Chmod(receiptParent, 0700); e != nil {
+				t.Fatal(e)
+			}
+			opt.receipt = filepath.Join(receiptParent, "native.json")
+			script := "#!/bin/sh\nexit 0\n"
+			if scenario == "joined-failure" {
+				script = "#!/bin/sh\nexit 7\n"
+			}
+			if e := os.WriteFile(opt.tool, []byte(script), 0700); e != nil {
+				t.Fatal(e)
+			}
+			opt.digest, _ = nativeDigest(opt.tool, 160<<20, true)
+			var owned, restricted string
+			var identity os.FileInfo
+			opt.workspace = func() (*nativeWorkspace, error) {
+				w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+				if e != nil {
+					return w, e
+				}
+				owned = w.path
+				restricted = filepath.Join(owned, "owned-cache")
+				if e = os.Mkdir(restricted, 0700); e != nil {
+					return nil, errors.Join(e, w.cleanup())
+				}
+				if e = os.WriteFile(filepath.Join(restricted, "owned-file"), []byte("inert residue"), 0600); e != nil {
+					return nil, errors.Join(e, w.cleanup())
+				}
+				identity, e = os.Lstat(restricted)
+				if e != nil {
+					return nil, errors.Join(e, w.cleanup())
+				}
+				t.Cleanup(func() {
+					current, err := os.Lstat(restricted)
+					if os.IsNotExist(err) {
+						return
+					}
+					if err != nil || !os.SameFile(identity, current) {
+						t.Error("owned fixture identity changed; restore refused")
+						return
+					}
+					if err = os.Chmod(restricted, 0700); err != nil {
+						t.Error("owned fixture restore failed")
+					}
+				})
+				if e = os.Chmod(restricted, 0500); e != nil {
+					return nil, errors.Join(e, w.cleanup())
+				}
+				if scenario == "partial-init" {
+					if e = os.Mkdir(filepath.Join(owned, "h"), 0700); e != nil {
+						return nil, errors.Join(e, w.cleanup())
+					}
+				}
+				return w, nil
+			}
+			calls := 0
+			opt.run = func(c *exec.Cmd) error {
+				calls++
+				if scenario == "unstarted" {
+					return nil
+				}
+				e := c.Run()
+				if e == nil && scenario == "postcheck-failure" {
+					e = os.WriteFile(filepath.Join(root, "dist/plugin"), []byte("inert changed artifact"), 0700)
+				}
+				return e
+			}
+			result, e := checkNativeRelease(root, args, opt)
+			if scenario == "joined-success" {
+				if e != nil || result == "" || calls != 1 {
+					t.Fatalf("verified joined permission recovery refused: %v", e)
+				}
+				if _, e := os.Lstat(owned); !os.IsNotExist(e) {
+					t.Fatal("exact owned workspace survived successful recovery")
+				}
+				if _, e := os.Stat(opt.receipt); e != nil {
+					t.Fatal("verified joined cleanup did not produce receipt")
+				}
+				return
+			}
+			if !errors.Is(e, syscall.EACCES) || result != "" {
+				t.Fatalf("unproved successful verifier cleanup did not refuse: %v", e)
+			}
+			if scenario == "partial-init" && calls != 0 {
+				t.Fatal("partial initialization invoked verifier")
+			}
+			current, statErr := os.Lstat(restricted)
+			if statErr != nil || !os.SameFile(identity, current) || current.Mode().Perm() != 0500 {
+				t.Fatal("unproved successful verifier changed restrictive directory")
+			}
+			if _, e := os.Lstat(opt.receipt); !os.IsNotExist(e) {
+				t.Fatal("unproved successful verifier minted receipt")
+			}
+			b, e := os.ReadFile(opt.receipt + ".status")
+			if e != nil {
+				t.Fatal(e)
+			}
+			var d nativeFailureDiagnostic
+			if json.Unmarshal(b, &d) != nil || d.CleanupPhase != "remove" || d.CleanupReason != "permission-denied" ||
+				d.Joined != (scenario == "joined-failure" || scenario == "postcheck-failure") {
+				t.Fatal("unauthorized repair diagnostic lost actual refusal")
+			}
+		})
+	}
 }

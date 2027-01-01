@@ -589,6 +589,7 @@ func TestTagCleanupPhaseWire(t *testing.T) {
 	for _, tc := range []struct{ name, from, to, want string }{
 		{"valid", "", "", `"observation":"refused"`},
 		{"valid-remove-permission", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"remove","cleanup_reason":"permission-denied"`, `"observation":"refused"`},
+		{"valid-repair-cross-mount", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"cross-device"`, `"observation":"refused"`},
 		{"unknown-phase", "privacy", "inert-private-phase", `"observation":"unusable"`},
 		{"unknown-reason", "mismatch", "inert-private-reason", `"observation":"unusable"`},
 		{"missing-phase", `,"cleanup_phase":"privacy"`, "", `"observation":"unusable"`},

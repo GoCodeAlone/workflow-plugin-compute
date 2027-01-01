@@ -23,6 +23,8 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 // Immutable official Workflow release v0.78.2, asset 442231027. This binds the
@@ -275,7 +277,10 @@ func checkNativeRelease(root string, args []string, opt nativeCheckOptions) (res
 			diagnostic.PrimaryPhase = phase
 		}
 		diagnostic.Cleanup = "removed"
-		cleanupErr := workspace.cleanup()
+		// Permission recovery is authorized only after the actual verifier joined
+		// successfully and the artifact/manifest/tool postchecks all passed.
+		allowPermissionRepair := err == nil && diagnostic.Joined && diagnostic.VerifierResult == "exited" && diagnostic.Exit != nil && *diagnostic.Exit == 0
+		cleanupErr := workspace.cleanupWithPermissionRepair(allowPermissionRepair)
 		// Optional synthetic post-cleanup check; production never substitutes
 		// the mandatory identity-bound cleanup with a caller-supplied remover.
 		if cleanupErr == nil && opt.afterCleanup != nil {
@@ -602,6 +607,12 @@ func nativeCleanupReason(err error) string {
 		return "not-empty"
 	case errors.Is(err, syscall.EBUSY):
 		return "busy"
+	case errors.Is(err, syscall.EXDEV):
+		return "cross-device"
+	case errors.Is(err, syscall.ELOOP):
+		return "symlink-refused"
+	case errors.Is(err, syscall.ENOSYS):
+		return "unsupported"
 	case errors.Is(err, syscall.EIO):
 		return "io"
 	case errors.Is(err, os.ErrClosed):
@@ -627,7 +638,212 @@ func nativeCleanupAt(phase string, observed, cause error) error {
 	return &nativeCleanupFailure{phase: phase, reason: nativeCleanupReason(observed), cause: cause}
 }
 
-func (w *nativeWorkspace) cleanup() (err error) {
+// The only production caller authorizes recovery after the trusted native
+// verifier joined successfully and the exact private workspace was admitted.
+// No mount crossing (including bind mounts), symlink traversal, or cwd/path-
+// based chmod is allowed. This protects the owned 0700 workspace from other
+// users; it does not isolate a hostile concurrent process with the same UID
+// or privileged mount/rename authority.
+const (
+	nativeRepairMaxDepth   = 24
+	nativeRepairMaxEntries = 8192
+	nativeRepairMaxDirs    = 256
+	nativeRepairMaxChanges = 64
+)
+
+func nativeRepairOpen(parent *os.File, rel string, flags int) (*os.File, error) {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || rel == "." || !filepath.IsLocal(rel) || filepath.Clean(rel) != rel {
+		return nil, errors.New("native permission recovery path or platform refused")
+	}
+	fd, e := unix.Openat2(int(parent.Fd()), rel, &unix.OpenHow{
+		Flags:   uint64(flags | unix.O_CLOEXEC | unix.O_NOFOLLOW),
+		Resolve: unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_BENEATH,
+	})
+	if e != nil {
+		return nil, e
+	}
+	return os.NewFile(uintptr(fd), "native-recovery"), nil
+}
+
+func nativeRepairOwned(info, root os.FileInfo) bool {
+	if info == nil || root == nil {
+		return false
+	}
+	child, ok := info.Sys().(*syscall.Stat_t)
+	base, rootOK := root.Sys().(*syscall.Stat_t)
+	return ok && rootOK && int(child.Uid) == os.Geteuid() && child.Dev == base.Dev
+}
+
+type nativeRepairCandidate struct {
+	rel      string
+	file     *os.File
+	identity os.FileInfo
+}
+
+func (w *nativeWorkspace) repairRestrictiveDirectories() (count int, err error) {
+	// Root.Open(".") opens the already held parent capability. The single
+	// child and every descendant are opened by the kernel with no symlink
+	// and no mount crossing; absent kernel support fails closed.
+	parent, e := w.parent.Open(".")
+	if e != nil {
+		return 0, e
+	}
+	defer func() { err = errors.Join(err, parent.Close()) }()
+	root, e := nativeRepairOpen(parent, w.name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK)
+	if e != nil {
+		return 0, e
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+	rootInfo, e := root.Stat()
+	if e != nil || !os.SameFile(w.identity, rootInfo) || nativePrivateDirectory(rootInfo, os.Geteuid()) != nil {
+		return 0, errors.New("native recovery root custody refused")
+	}
+	checkRoot := func() error {
+		anchored, e := w.parent.Lstat(w.name)
+		named, p := os.Lstat(w.path)
+		current, c := root.Stat()
+		if e != nil || p != nil || c != nil || !os.SameFile(rootInfo, anchored) || !os.SameFile(rootInfo, named) ||
+			!os.SameFile(rootInfo, current) || nativePrivateDirectory(current, os.Geteuid()) != nil {
+			return errors.New("native recovery root identity/privacy changed")
+		}
+		return nil
+	}
+	if e = checkRoot(); e != nil {
+		return 0, e
+	}
+
+	var candidates []nativeRepairCandidate
+	defer func() {
+		for _, candidate := range candidates {
+			err = errors.Join(err, candidate.file.Close())
+		}
+	}()
+	entries, dirs := 0, 1
+	var visit func(*os.File, string, int) error
+	visit = func(dir *os.File, rel string, depth int) error {
+		if depth > nativeRepairMaxDepth {
+			return errors.New("native recovery depth budget exceeded")
+		}
+		for {
+			batch, readErr := dir.ReadDir(128)
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return readErr
+			}
+			for _, entry := range batch {
+				entries++
+				if entries > nativeRepairMaxEntries {
+					return errors.New("native recovery entry budget exceeded")
+				}
+				name := entry.Name()
+				if name == "." || name == ".." || filepath.Base(name) != name || !filepath.IsLocal(name) {
+					return errors.New("native recovery child name refused")
+				}
+				// O_PATH never opens file/device contents. With O_NOFOLLOW the
+				// final symlink is held as a leaf, never traversed or changed.
+				leaf, e := nativeRepairOpen(dir, name, unix.O_PATH)
+				if e != nil {
+					return e
+				}
+				info, statErr := leaf.Stat()
+				closeErr := leaf.Close()
+				if statErr != nil || closeErr != nil {
+					return errors.Join(statErr, closeErr)
+				}
+				if !nativeRepairOwned(info, rootInfo) {
+					return errors.New("native recovery foreign child refused")
+				}
+				if !info.IsDir() {
+					continue
+				}
+				dirs++
+				mode := info.Mode()
+				if dirs > nativeRepairMaxDirs || mode.Perm()&0500 != 0500 ||
+					mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+					return errors.New("native recovery directory policy/budget refused")
+				}
+				child, e := nativeRepairOpen(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK)
+				if e != nil {
+					return e
+				}
+				heldInfo, statErr := child.Stat()
+				if statErr != nil || !os.SameFile(info, heldInfo) || !nativeRepairOwned(heldInfo, rootInfo) || info.Mode() != heldInfo.Mode() {
+					return errors.Join(errors.New("native recovery child identity changed"), statErr, child.Close())
+				}
+				childRel := filepath.Join(rel, name)
+				keep := mode.Perm()&0200 == 0
+				if keep {
+					if len(candidates) >= nativeRepairMaxChanges {
+						return errors.Join(errors.New("native recovery change budget exceeded"), child.Close())
+					}
+					candidates = append(candidates, nativeRepairCandidate{childRel, child, heldInfo})
+				}
+				stepErr := visit(child, childRel, depth+1)
+				if !keep {
+					stepErr = errors.Join(stepErr, child.Close())
+				}
+				if stepErr != nil {
+					return stepErr
+				}
+			}
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+		}
+	}
+	if e = visit(root, "", 0); e != nil {
+		return 0, e
+	}
+	// Complete the bounded read-only census before changing any ownership
+	// permission. Re-resolve all candidates relative to the exact held root
+	// and check their unchanged private identities before any chmod.
+	if e = checkRoot(); e != nil {
+		return 0, e
+	}
+	for _, candidate := range candidates {
+		current, e := nativeRepairOpen(root, candidate.rel, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK)
+		if e != nil {
+			return 0, e
+		}
+		info, statErr := current.Stat()
+		closeErr := current.Close()
+		if statErr != nil || closeErr != nil || !os.SameFile(candidate.identity, info) ||
+			!nativeRepairOwned(info, rootInfo) || info.Mode() != candidate.identity.Mode() {
+			return 0, errors.Join(errors.New("native recovery candidate changed"), statErr, closeErr)
+		}
+	}
+	for _, candidate := range candidates {
+		if e = checkRoot(); e != nil {
+			return count, e
+		}
+		// Recheck the named path immediately before each descriptor mutation.
+		// The original candidate handle remains held, preventing inode reuse
+		// from satisfying identity equality.
+		current, e := nativeRepairOpen(root, candidate.rel, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK)
+		if e != nil {
+			return count, e
+		}
+		info, statErr := current.Stat()
+		if statErr != nil || !os.SameFile(candidate.identity, info) || !nativeRepairOwned(info, rootInfo) ||
+			info.Mode() != candidate.identity.Mode() {
+			return count, errors.Join(errors.New("native recovery candidate changed before chmod"), statErr, current.Close())
+		}
+		mode := candidate.identity.Mode().Perm() | 0200
+		if e = current.Chmod(mode); e != nil {
+			return count, errors.Join(e, current.Close())
+		}
+		info, statErr = current.Stat()
+		closeErr := current.Close()
+		if statErr != nil || closeErr != nil || !os.SameFile(candidate.identity, info) || !nativeRepairOwned(info, rootInfo) || info.Mode().Perm() != mode {
+			return count, errors.Join(errors.New("native recovery permission readback unproved"), statErr, closeErr)
+		}
+		count++
+	}
+	return count, checkRoot()
+}
+
+func (w *nativeWorkspace) cleanup() error { return w.cleanupWithPermissionRepair(false) }
+
+func (w *nativeWorkspace) cleanupWithPermissionRepair(allowPermissionRepair bool) (err error) {
 	if w.closed {
 		return w.cleanupErr
 	}
@@ -652,7 +868,25 @@ func (w *nativeWorkspace) cleanup() (err error) {
 	}
 	privacyErr := nativePrivateDirectory(current, os.Geteuid())
 	if e = w.parent.RemoveAll(w.name); e != nil {
-		return nativeCleanupAt("remove", e, errors.Join(privacyErr, fmt.Errorf("native owned removal failed: %w", e)))
+		// Recover only the observed filesystem permission-denied class and
+		// only for a still-private, identity-bound owned workspace. An
+		// unsupported/foreign/unproved census retains the original refusal.
+		if allowPermissionRepair && privacyErr == nil && errors.Is(e, syscall.EACCES) {
+			original := e
+			changed, repairErr := w.repairRestrictiveDirectories()
+			if repairErr != nil {
+				return nativeCleanupAt("repair", repairErr, errors.Join(fmt.Errorf("native owned removal failed: %w", original), repairErr))
+			}
+			if changed > 0 {
+				e = w.parent.RemoveAll(w.name)
+				if e != nil {
+					return nativeCleanupAt("remove", e, errors.Join(fmt.Errorf("initial native owned removal failed: %w", original), fmt.Errorf("native owned removal retry failed: %w", e)))
+				}
+			}
+		}
+		if e != nil {
+			return nativeCleanupAt("remove", e, errors.Join(privacyErr, fmt.Errorf("native owned removal failed: %w", e)))
+		}
 	}
 	if _, e = w.parent.Lstat(w.name); !os.IsNotExist(e) {
 		return nativeCleanupAt("remaining", e, errors.Join(privacyErr, errors.New("native workspace remains after cleanup")))

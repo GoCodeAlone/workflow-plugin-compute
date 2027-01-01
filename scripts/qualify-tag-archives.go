@@ -171,8 +171,8 @@ func tagNativeDiagnostic(source string, env []string) string {
 		return unusable
 	}
 	if d.Cleanup == "failed" {
-		cleanupPhases := map[string]bool{"identity": true, "owner": true, "path": true, "privacy": true, "remove": true, "remaining": true, "close": true, "unclassified": true}
-		cleanupReasons := map[string]bool{"mismatch": true, "permission-denied": true, "operation-not-permitted": true, "not-found": true, "not-empty": true, "busy": true, "io": true, "closed": true, "invalid": true, "other": true}
+		cleanupPhases := map[string]bool{"identity": true, "owner": true, "path": true, "privacy": true, "remove": true, "repair": true, "remaining": true, "close": true, "unclassified": true}
+		cleanupReasons := map[string]bool{"mismatch": true, "permission-denied": true, "operation-not-permitted": true, "not-found": true, "not-empty": true, "busy": true, "cross-device": true, "symlink-refused": true, "unsupported": true, "io": true, "closed": true, "invalid": true, "other": true}
 		if !cleanupPhases[d.CleanupPhase] || !cleanupReasons[d.CleanupReason] ||
 			(d.CleanupPhase == "privacy" && d.CleanupReason != "mismatch") ||
 			((d.CleanupPhase == "remove" || d.CleanupPhase == "close" || d.CleanupPhase == "unclassified") && d.CleanupReason == "mismatch") {
