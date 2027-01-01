@@ -3,10 +3,10 @@
 BINARY_NAME = workflow-plugin-compute
 
 build:
-	GOWORK=off GOPRIVATE=github.com/GoCodeAlone/* go build -o bin/$(BINARY_NAME) ./cmd/$(BINARY_NAME)
+	GOWORK=off go build -o bin/$(BINARY_NAME) ./cmd/$(BINARY_NAME)
 
 test:
-	GOWORK=off GOPRIVATE=github.com/GoCodeAlone/* go test ./...
+	GOWORK=off go test ./...
 
 validate:
 	wfctl validate workflow.yaml

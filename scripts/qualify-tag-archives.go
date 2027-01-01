@@ -89,17 +89,47 @@ func runTagChild(dir string, env, argv []string) ([]byte, error) {
 }
 
 // Diagnostic-only wire. It never authorizes an artifact or changes failure.
+// Fixed counts from the native checker's existing bounded directory census.
+// No path strings or creator attribution cross the diagnostic boundary.
+type tagNativeRepairCensus struct {
+	Directories  int `json:"directories"`
+	Candidates   int `json:"candidates"`
+	GoModules    int `json:"go_modules"`
+	GoToolchains int `json:"go_toolchains"`
+	GoBuildCache int `json:"go_build_cache"`
+	WfctlCache   int `json:"wfctl_cache"`
+	OtherHome    int `json:"other_home"`
+	OtherTemp    int `json:"other_temp"`
+}
+
+func (c *tagNativeRepairCensus) valid() bool {
+	if c == nil || c.Directories != 256 || c.Candidates < 0 || c.Candidates >= c.Directories {
+		return false
+	}
+	total := 0
+	for _, count := range []int{c.GoModules, c.GoToolchains, c.GoBuildCache, c.WfctlCache, c.OtherHome, c.OtherTemp} {
+		if count < 0 || count > c.Directories {
+			return false
+		}
+		total += count
+	}
+	return total == c.Directories
+}
+
 type tagNativeStatus struct {
-	Schema         int    `json:"schema"`
-	Scope          string `json:"scope"`
-	PrimaryPhase   string `json:"primary_phase"`
-	VerifierResult string `json:"verifier_result"`
-	Joined         bool   `json:"joined"`
-	Exit           *int   `json:"exit,omitempty"`
-	Cleanup        string `json:"cleanup"`
-	TmpBytes       *int   `json:"tmpdir_bytes,omitempty"`
-	ReasonHint     string `json:"reason_hint,omitempty"`
-	SocketBytes    *int   `json:"socket_path_bytes,omitempty"`
+	Schema         int                    `json:"schema"`
+	Scope          string                 `json:"scope"`
+	PrimaryPhase   string                 `json:"primary_phase"`
+	VerifierResult string                 `json:"verifier_result"`
+	Joined         bool                   `json:"joined"`
+	Exit           *int                   `json:"exit,omitempty"`
+	Cleanup        string                 `json:"cleanup"`
+	CleanupPhase   string                 `json:"cleanup_phase,omitempty"`
+	CleanupReason  string                 `json:"cleanup_reason,omitempty"`
+	RepairCensus   *tagNativeRepairCensus `json:"repair_census,omitempty"`
+	TmpBytes       *int                   `json:"tmpdir_bytes,omitempty"`
+	ReasonHint     string                 `json:"reason_hint,omitempty"`
+	SocketBytes    *int                   `json:"socket_path_bytes,omitempty"`
 }
 
 func tagNativeDiagnostic(source string, env []string) string {
@@ -166,6 +196,41 @@ func tagNativeDiagnostic(source string, env []string) string {
 	phases := map[string]bool{"none": true, "artifact": true, "tool": true, "manifest": true, "receipt-destination": true, "workspace": true, "verifier": true, "postcheck": true, "receipt": true}
 	cleanups := map[string]bool{"not-created": true, "removed": true, "failed": true}
 	if d.Schema != 1 || d.Scope != "native-hook-diagnostic" || !phases[d.PrimaryPhase] || !cleanups[d.Cleanup] || (d.PrimaryPhase == "none" && d.Cleanup != "failed") {
+		return unusable
+	}
+	if d.Cleanup == "failed" {
+		cleanupPhases := map[string]bool{"identity": true, "owner": true, "path": true, "privacy": true, "remove": true, "repair": true, "remaining": true, "close": true, "unclassified": true}
+		cleanupReasons := map[string]bool{"mismatch": true, "permission-denied": true, "operation-not-permitted": true, "not-found": true, "not-empty": true, "busy": true, "cross-device": true, "symlink-refused": true, "unsupported": true, "io": true, "closed": true, "invalid": true, "other": true}
+		repairReasons := map[string]bool{
+			"repair-path-platform":       true,
+			"repair-root-custody":        true,
+			"repair-root-identity":       true,
+			"repair-depth-budget":        true,
+			"repair-entry-budget":        true,
+			"repair-child-name":          true,
+			"repair-foreign-child":       true,
+			"repair-directory-budget":    true,
+			"repair-directory-mode":      true,
+			"repair-child-identity":      true,
+			"repair-change-budget":       true,
+			"repair-candidate-identity":  true,
+			"repair-candidate-pre-chmod": true,
+			"repair-permission-readback": true,
+		}
+		if !cleanupPhases[d.CleanupPhase] || (!cleanupReasons[d.CleanupReason] && !(d.CleanupPhase == "repair" && repairReasons[d.CleanupReason])) ||
+			(d.CleanupPhase == "repair" && (d.PrimaryPhase != "none" || d.VerifierResult != "exited" || !d.Joined || d.Exit == nil || *d.Exit != 0)) ||
+			(d.CleanupPhase == "privacy" && d.CleanupReason != "mismatch") ||
+			((d.CleanupPhase == "remove" || d.CleanupPhase == "close" || d.CleanupPhase == "unclassified") && d.CleanupReason == "mismatch") {
+			return unusable
+		}
+	} else if d.CleanupPhase != "" || d.CleanupReason != "" {
+		return unusable
+	}
+	if d.Cleanup == "failed" && d.CleanupPhase == "repair" && d.CleanupReason == "repair-directory-budget" {
+		if !d.RepairCensus.valid() {
+			return unusable
+		}
+	} else if d.RepairCensus != nil {
 		return unusable
 	}
 	if d.TmpBytes != nil && (*d.TmpBytes <= 0 || *d.TmpBytes > 4096) {
@@ -311,13 +376,13 @@ func (q tagQualification) execute(out io.Writer) error {
 			return errors.New("qualification receipts must be fresh")
 		}
 	}
-	markerPath := filepath.Join(q.root, "credentials-removed")
+	markerPath := filepath.Join(q.root, "public-closure-verified")
 	if _, e := tagFileHash(markerPath, 16, false); e != nil {
-		return errors.New("credential-removal prerequisite missing")
+		return errors.New("public dependency closure prerequisite missing")
 	}
 	marker, e := os.ReadFile(markerPath)
-	if e != nil || string(marker) != "removed\n" {
-		return errors.New("credential-removal prerequisite missing")
+	if e != nil || string(marker) != "verified\n" {
+		return errors.New("public dependency closure prerequisite missing")
 	}
 	authConfigs, e := filepath.Glob(filepath.Join(q.root, "auth.*", ".gitconfig"))
 	if e != nil || len(authConfigs) != 0 {

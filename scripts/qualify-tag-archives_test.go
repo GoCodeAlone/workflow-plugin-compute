@@ -151,7 +151,7 @@ func TestTagToolAuthenticationStopsBeforeExecution(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	if e := os.WriteFile(filepath.Join(root, "credentials-removed"), []byte("removed\n"), 0600); e != nil {
+	if e := os.WriteFile(filepath.Join(root, "public-closure-verified"), []byte("verified\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
 	tool := filepath.Join(root, "inert-tool")
@@ -162,50 +162,103 @@ func TestTagToolAuthenticationStopsBeforeExecution(t *testing.T) {
 		t.Fatal("unauthenticated tool executed")
 		return nil, nil
 	}}
+	// The pre-existing stale acquisition credential file refusal remains
+	// enforced even though the new acquisition never creates one.
+	auth := filepath.Join(root, "auth.fixture")
+	if e := os.Mkdir(auth, 0700); e != nil {
+		t.Fatal(e)
+	}
+	residue := filepath.Join(auth, ".gitconfig")
+	if e := os.WriteFile(residue, []byte("inert-residue-marker"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := q.execute(&bytes.Buffer{}); e == nil || !strings.Contains(e.Error(), "acquisition credential files remain") || strings.Contains(e.Error(), "inert-residue-marker") {
+		t.Fatal("stale credential file not refused before execution")
+	}
+	if e := os.Remove(residue); e != nil {
+		t.Fatal(e)
+	}
 	if e := q.execute(&bytes.Buffer{}); e == nil || !strings.Contains(e.Error(), "engine authentication failed") {
 		t.Fatalf("authentication boundary did not reach expected engine refusal: %v", e)
 	}
 }
 
-func TestOwnedCredentialResidueBoundary(t *testing.T) {
-	b, e := os.ReadFile("../.github/workflows/tag-qualification.yml")
-	if e != nil {
-		t.Fatal(e)
+func TestPublicDependencyAcquisitionBoundary(t *testing.T) {
+	b, err := os.ReadFile("../.github/workflows/tag-qualification.yml")
+	if err != nil {
+		t.Fatal(err)
 	}
 	s := string(b)
-	a := strings.Index(s, "          set +e\n")
-	if a < 0 {
-		t.Fatal("residue boundary missing")
+	_, step, found := strings.Cut(s, "      - name: Acquire pinned public dependencies without credentials\n")
+	if !found {
+		t.Fatal("public dependency acquisition missing")
 	}
-	z := strings.Index(s[a:], "          test \"$(du -sk")
-	if z < 0 {
-		t.Fatal("residue boundary missing")
+	step, _, _ = strings.Cut(step, "\n      - name: ")
+	_, block, found := strings.Cut(step, "        run: |\n")
+	if !found {
+		t.Fatal("public acquisition body missing")
 	}
-	block := s[a : a+z]
-	for _, present := range []bool{false, true} {
-		t.Run(map[bool]string{false: "clean", true: "residue"}[present], func(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "anonymous-complete", true: "resolution-failure"}[fail], func(t *testing.T) {
 			root := t.TempDir()
-			value := "harmless input"
-			if present {
-				value = "inert-residue-marker"
+			for _, dir := range []string{"bin", "gopath", "module-cache", "build-cache", "acquire-tmp"} {
+				if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if e := os.WriteFile(filepath.Join(root, "input"), []byte(value), 0600); e != nil {
-				t.Fatal(e)
+			if fail {
+				if err := os.WriteFile(filepath.Join(root, "gopath", "fail"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Exercise the actual acquisition shell with an inert Go shim.
+			// The child must not receive even a synthetic ambient credential.
+			const fake = `#!/bin/sh
+set -eu
+test "${GOAUTH}" = off
+test "${GOENV}" = off
+test "${GOWORK}" = off
+test "${GOPROXY}" = https://proxy.golang.org
+test "${GOSUMDB}" = sum.golang.org
+test "${GOVCS}" = '*:off'
+test "${GIT_CONFIG_GLOBAL}" = /dev/null
+test "${GOPRIVATE}" = ''
+test "${GONOPROXY}" = ''
+test "${GONOSUMDB}" = ''
+test -z "${RELEASES_TOKEN+x}"
+test -z "${GITHUB_TOKEN+x}"
+case "$*" in
+  'mod tidy -diff'|'list -m -json all'|'list -deps -test ./...') ;;
+  *) exit 99 ;;
+esac
+printf '%s\n' "$*" >> "$GOPATH/calls"
+if test -f "$GOPATH/fail" && test "$*" = 'list -m -json all'; then exit 7; fi
+`
+			if err := os.WriteFile(filepath.Join(root, "bin", "go"), []byte(fake), 0700); err != nil {
+				t.Fatal(err)
 			}
 			cmd := exec.Command("/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", block)
-			cmd.Env = []string{"PATH=/usr/bin:/bin", "OWNED_ROOT=" + root, "RELEASES_TOKEN=inert-residue-marker"}
+			cmd.Env = []string{"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin", "OWNED_ROOT=" + root, "RELEASES_TOKEN=inert-residue-marker", "GITHUB_TOKEN=inert-residue-marker"}
 			var out, errout bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &errout
-			e := cmd.Run()
-			if (e != nil) != present || strings.Contains(out.String()+errout.String(), "inert-residue-marker") {
-				t.Fatalf("owned residue guard failed: %v", e)
+			err := cmd.Run()
+			if (err != nil) != fail || strings.Contains(out.String()+errout.String(), "inert-residue-marker") {
+				t.Fatalf("anonymous acquisition boundary failed: %v", err)
 			}
-			_, e = os.Lstat(filepath.Join(root, "credentials-removed"))
-			if present && !os.IsNotExist(e) {
-				t.Fatal("residue created execution marker")
+			calls, err := os.ReadFile(filepath.Join(root, "gopath", "calls"))
+			want := "mod tidy -diff\nlist -m -json all\n"
+			if !fail {
+				want += "list -deps -test ./...\n"
 			}
-			if !present && e != nil {
-				t.Fatal("clean input did not permit execution")
+			if err != nil || string(calls) != want {
+				t.Fatal("unexpected acquisition order or replay")
+			}
+			marker, err := os.ReadFile(filepath.Join(root, "public-closure-verified"))
+			if fail && !os.IsNotExist(err) {
+				t.Fatal("failed resolution created execution marker")
+			}
+			if !fail && (err != nil || string(marker) != "verified\n") {
+				t.Fatal("complete anonymous closure did not permit execution")
 			}
 		})
 	}
@@ -528,5 +581,164 @@ func TestNumericQualificationTag(t *testing.T) {
 		if _, e := numericQualificationTag(bad); e == nil {
 			t.Fatal("invalid or sentinel source accepted")
 		}
+	}
+}
+
+func TestTagCleanupPhaseWire(t *testing.T) {
+	good := `{"schema":1,"scope":"native-hook-diagnostic","primary_phase":"none","verifier_result":"exited","joined":true,"exit":0,"cleanup":"failed","cleanup_phase":"privacy","cleanup_reason":"mismatch","tmpdir_bytes":30}`
+	for _, tc := range []struct{ name, from, to, want string }{
+		{"valid", "", "", `"observation":"refused"`},
+		{"valid-remove-permission", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"remove","cleanup_reason":"permission-denied"`, `"observation":"refused"`},
+		{"valid-repair-cross-mount", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"cross-device"`, `"observation":"refused"`},
+		{"valid-repair-path-platform", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-path-platform"`, `"observation":"refused"`},
+		{"valid-repair-root-custody", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-root-custody"`, `"observation":"refused"`},
+		{"valid-repair-root-identity", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-root-identity"`, `"observation":"refused"`},
+		{"valid-repair-depth-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-depth-budget"`, `"observation":"refused"`},
+		{"valid-repair-entry-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-entry-budget"`, `"observation":"refused"`},
+		{"valid-repair-child-name", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-child-name"`, `"observation":"refused"`},
+		{"valid-repair-foreign-child", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-foreign-child"`, `"observation":"refused"`},
+		{"valid-repair-directory-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"refused"`},
+		{"missing-repair-census", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget"`, `"observation":"unusable"`},
+		{"invalid-census-count", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":243}`, `"observation":"unusable"`},
+		{"invalid-census-negative", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_modules":-1,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-candidates", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":256,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-directory-total", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":257,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-extra-path", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242,"path":"inert-private-path"}`, `"observation":"unusable"`},
+		{"invalid-census-duplicate", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-other-repair-reason", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-mode","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-other-phase", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"remove","cleanup_reason":"permission-denied","repair_census":{"directories":256,"candidates":255,"go_modules":3,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":242}`, `"observation":"unusable"`},
+		{"invalid-census-missing-zero-field", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-budget","repair_census":{"directories":256,"candidates":255,"go_toolchains":2,"go_build_cache":2,"wfctl_cache":2,"other_home":5,"other_temp":245}`, `"observation":"unusable"`},
+		{"valid-repair-directory-mode", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-directory-mode"`, `"observation":"refused"`},
+		{"valid-repair-child-identity", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-child-identity"`, `"observation":"refused"`},
+		{"valid-repair-change-budget", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-change-budget"`, `"observation":"refused"`},
+		{"valid-repair-candidate-identity", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-candidate-identity"`, `"observation":"refused"`},
+		{"valid-repair-candidate-pre-chmod", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-candidate-pre-chmod"`, `"observation":"refused"`},
+		{"valid-repair-permission-readback", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-permission-readback"`, `"observation":"refused"`},
+		{"repair-reason-in-remove", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"remove","cleanup_reason":"repair-directory-mode"`, `"observation":"unusable"`},
+		{"unknown-repair-reason", `"cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"cleanup_phase":"repair","cleanup_reason":"repair-inert-private"`, `"observation":"unusable"`},
+		{"repair-verifier-failed", `"primary_phase":"none","verifier_result":"exited","joined":true,"exit":0,"cleanup":"failed","cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"primary_phase":"verifier","verifier_result":"exited","joined":true,"exit":1,"cleanup":"failed","cleanup_phase":"repair","cleanup_reason":"repair-directory-mode"`, `"observation":"unusable"`},
+		{"repair-verifier-unstarted", `"primary_phase":"none","verifier_result":"exited","joined":true,"exit":0,"cleanup":"failed","cleanup_phase":"privacy","cleanup_reason":"mismatch"`, `"primary_phase":"verifier","verifier_result":"not-started","joined":false,"cleanup":"failed","cleanup_phase":"repair","cleanup_reason":"repair-directory-mode"`, `"observation":"unusable"`},
+		{"unknown-phase", "privacy", "inert-private-phase", `"observation":"unusable"`},
+		{"unknown-reason", "mismatch", "inert-private-reason", `"observation":"unusable"`},
+		{"missing-phase", `,"cleanup_phase":"privacy"`, "", `"observation":"unusable"`},
+		{"missing-reason", `,"cleanup_reason":"mismatch"`, "", `"observation":"unusable"`},
+		{"wrong-pair", "mismatch", "permission-denied", `"observation":"unusable"`},
+		{"wrong-cleanup", `"cleanup":"failed"`, `"cleanup":"removed"`, `"observation":"unusable"`},
+		{"duplicate", `"cleanup_phase":"privacy"`, `"cleanup_phase":"privacy","cleanup_phase":"privacy"`, `"observation":"unusable"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := good
+			if tc.from != "" {
+				wire = strings.Replace(good, tc.from, tc.to, 1)
+			}
+			dir := t.TempDir()
+			if e := os.Chmod(dir, 0700); e != nil {
+				t.Fatal(e)
+			}
+			receipt := filepath.Join(dir, "native.json")
+			if e := os.WriteFile(receipt+".status", []byte(wire), 0600); e != nil {
+				t.Fatal(e)
+			}
+			_, e := runTagChild(t.TempDir(), []string{"PATH=/usr/bin:/bin", "NATIVE_CHECK_RECEIPT=" + receipt}, []string{"/bin/sh", "-c", "exit 1"})
+			if e == nil || !strings.Contains(e.Error(), tc.want) || strings.Contains(e.Error(), "private") || strings.Contains(e.Error(), dir) {
+				t.Fatal("strict cleanup diagnostic consumer accepted malformed facts or disclosed input")
+			}
+		})
+	}
+}
+
+func TestTagCleanupPhaseProducerCrossing(t *testing.T) {
+	argv := []string{filepath.Join(runtime.GOROOT(), "bin/go"), "test", "-v", "-count=1", "-p=1", "-timeout=30s", "-run", "^TestNativeCleanupPhaseProducer$", "check-native-release.go", "check-native-release_test.go"}
+	b, e := runTagChild(".", os.Environ(), argv)
+	if e != nil {
+		t.Fatal("actual cleanup phase producer fixture failed")
+	}
+	var wire string
+	for _, line := range strings.Split(string(b), "\n") {
+		if _, v, ok := strings.Cut(line, "NATIVE_CLEANUP_PHASE_FIXTURE:"); ok {
+			if wire != "" {
+				t.Fatal("ambiguous cleanup phase fixture")
+			}
+			wire = v
+		}
+	}
+	if wire == "" {
+		t.Fatal("actual cleanup phase producer not observed")
+	}
+	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	receipt := filepath.Join(dir, "native.json")
+	if e := os.WriteFile(receipt+".status", []byte(wire), 0600); e != nil {
+		t.Fatal(e)
+	}
+	_, e = runTagChild(t.TempDir(), []string{"PATH=/usr/bin:/bin", "NATIVE_CHECK_RECEIPT=" + receipt}, []string{"/bin/sh", "-c", "exit 1"})
+	if e == nil || !strings.Contains(e.Error(), `"observation":"refused"`) || !strings.Contains(e.Error(), `"cleanup_phase":"privacy"`) || !strings.Contains(e.Error(), `"cleanup_reason":"mismatch"`) {
+		t.Fatal("actual cleanup phase did not cross strict consumer")
+	}
+}
+
+func TestTagRepairSemanticProducerCrossing(t *testing.T) {
+	argv := []string{filepath.Join(runtime.GOROOT(), "bin/go"), "test", "-v", "-count=1", "-p=1", "-timeout=30s", "-run", "^TestNativeRepairModeDiagnosticProducer$", "check-native-release.go", "check-native-release_test.go"}
+	b, e := runTagChild(".", os.Environ(), argv)
+	if e != nil {
+		t.Fatal("actual repair semantic reason producer fixture failed")
+	}
+	var wire string
+	for _, line := range strings.Split(string(b), "\n") {
+		if _, v, ok := strings.Cut(line, "NATIVE_REPAIR_REASON_FIXTURE:"); ok {
+			if wire != "" {
+				t.Fatal("ambiguous repair semantic reason fixture")
+			}
+			wire = v
+		}
+	}
+	if wire == "" {
+		t.Fatal("actual repair semantic reason producer not observed")
+	}
+	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	receipt := filepath.Join(dir, "native.json")
+	if e := os.WriteFile(receipt+".status", []byte(wire), 0600); e != nil {
+		t.Fatal(e)
+	}
+	_, e = runTagChild(t.TempDir(), []string{"PATH=/usr/bin:/bin", "NATIVE_CHECK_RECEIPT=" + receipt}, []string{"/bin/sh", "-c", "exit 1"})
+	if e == nil || !strings.Contains(e.Error(), `"observation":"refused"`) || !strings.Contains(e.Error(), `"cleanup_phase":"repair"`) || !strings.Contains(e.Error(), `"cleanup_reason":"repair-directory-mode"`) {
+		t.Fatal("actual repair semantic reason did not cross strict consumer")
+	}
+}
+
+func TestTagRepairCensusProducerCrossing(t *testing.T) {
+	argv := []string{filepath.Join(runtime.GOROOT(), "bin/go"), "test", "-v", "-count=1", "-p=1", "-timeout=30s", "-run", "^TestNativePermissionRepairCompleteDirectoryBound$/^descendants-256$", "check-native-release.go", "check-native-release_test.go"}
+	b, e := runTagChild(".", os.Environ(), argv)
+	if e != nil {
+		t.Fatal("actual repair census producer fixture failed")
+	}
+	var wire string
+	for _, line := range strings.Split(string(b), "\n") {
+		if _, v, ok := strings.Cut(line, "NATIVE_REPAIR_CENSUS_FIXTURE:"); ok {
+			if wire != "" {
+				t.Fatal("ambiguous repair census fixture")
+			}
+			wire = v
+		}
+	}
+	if wire == "" {
+		t.Fatal("actual repair census producer not observed")
+	}
+	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	receipt := filepath.Join(dir, "native.json")
+	if e := os.WriteFile(receipt+".status", []byte(wire), 0600); e != nil {
+		t.Fatal(e)
+	}
+	_, e = runTagChild(t.TempDir(), []string{"PATH=/usr/bin:/bin", "NATIVE_CHECK_RECEIPT=" + receipt}, []string{"/bin/sh", "-c", "exit 1"})
+	if e == nil || !strings.Contains(e.Error(), `"observation":"refused"`) || !strings.Contains(e.Error(), `"cleanup_phase":"repair"`) || !strings.Contains(e.Error(), `"cleanup_reason":"repair-directory-budget"`) || !strings.Contains(e.Error(), `"repair_census":{"directories":256,"candidates":255,"go_modules":0,"go_toolchains":0,"go_build_cache":0,"wfctl_cache":0,"other_home":1,"other_temp":255}`) {
+		t.Fatal("actual repair census did not cross strict consumer")
 	}
 }

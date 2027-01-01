@@ -44,7 +44,7 @@ V2: plugin-owned config decode rejects unknown fields
 V3: plugin passes secret/config refs through; raw secret values are not logged
 V4: step outputs include task/proof ids and statuses, not full secret-bearing payloads
 V5: local wfctl build/test commands run with `GOWORK=off` while repo is outside workspace `go.work`
-V6: plugin CI uses `RELEASES_TOKEN` + `GOPRIVATE` before fetching private GoCodeAlone modules
+V6: public plugin compilation and module acquisition use only released public dependencies, without private module credentials or origin fallback. Scoped same-repository release custody remains separate.
 V7: `step.compute_wait` stops on task failure/stall using task API state; proof API outage cannot mask failed/stalled task status
 V8: `step.compute_wait` proof success requires verifier status `accepted`; rejected/unknown proof metadata never satisfies required proof
 V9: `step.compute_map` timeout output is deterministic even if context expires during an HTTP poll
@@ -57,7 +57,7 @@ V15: `wfctl compute submit` supports command/container-build without leaking wor
 V16: `wfctl compute accounting export` includes raw contribution units and policy reward outputs without leaking token
 V17: docs/examples distinguish `compute.provider` Workflow connection from wfcompute provider/worker node
 V18: plugin guidance for public control-plane use excludes bootstrap token, provider mutation, package/campaign/trust-root mutation, and raw agent/supervisor control APIs
-V19: PR CI checks the plugin's internal adapter tests against current `workflow-compute` with a local module replace so private runtime API drift is caught after provider catalog types move to public compute-core.
+V19: PR CI validates the released public Compute Core SDK and provider contracts with anonymous module resolution. Private host/CLI compatibility is tested by the private host owner, not by fetching or replacing the private module in public CI.
 V20: manifest `stepTypes` exactly match runtime `StepTypes`
 V21: plugin step/CLI surfaces must not mention product-capture, BMW, edge lambda, edge CDN, or another provider-specific business domain
 V22: `compute.provider_catalog` accepts typed `workflow-plugin-compute-core/protocol.ProviderContract` records from provider plugins without defining a parallel plugin-local provider schema
@@ -89,7 +89,7 @@ T16|x|add public network-audit wrapper commands for projected audit-state and se
 
 id|date|cause|fix
 B1|2026-05-09|local `wfctl build` inherited parent `go.work` that excludes new module|C7,V5
-B2|2026-05-09|CI could not fetch private `workflow-compute` Go module until private module auth was wired|V6
+B2|2026-05-09|CI could not fetch private `workflow-compute` Go module; historical private module auth workaround superseded by released public SDK and anonymous dependency acquisition|V6
 B3|2026-05-09|review found wait-step failed tasks depended on proof API and discarded task stall flags|V7
 B4|2026-05-09|review found wait-step accepted any proof receipt status as satisfying proof|V8
 B5|2026-05-09|CI exposed `compute_map` timeout test receiving raw context-deadline transport error|V9

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/GoCodeAlone/workflow-compute/pkg/protocol"
+	"github.com/GoCodeAlone/workflow-plugin-compute-core/protocol"
 )
 
 type standaloneContainerTransport func(*http.Request) (*http.Response, error)

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -72,8 +73,25 @@ func nativeEnvironment(t *testing.T, cmd *exec.Cmd, root string) string {
 		}
 		values[k] = v
 	}
-	if len(values) != 9 || values["PATH"] != "/usr/bin:/bin" || values["LANG"] != "C" || values["LC_ALL"] != "C" || values["WFCTL_DIFFCACHE"] != ":memory:" || values["GIT_CONFIG_NOSYSTEM"] != "1" || values["GIT_CONFIG_GLOBAL"] != "/dev/null" || values["GIT_TERMINAL_PROMPT"] != "0" {
+	if len(values) != 21 || values["WFCTL_NO_UPDATE_CHECK"] != "1" || values["PATH"] != "/usr/bin:/bin" || values["LANG"] != "C" || values["LC_ALL"] != "C" || values["WFCTL_DIFFCACHE"] != ":memory:" || values["GIT_CONFIG_NOSYSTEM"] != "1" || values["GIT_CONFIG_GLOBAL"] != "/dev/null" || values["GIT_TERMINAL_PROMPT"] != "0" {
 		t.Fatal("child environment is not the exact allowlist")
+	}
+	for key, value := range map[string]string{
+		"GOTOOLCHAIN":        "local",
+		"GOENV":              "off",
+		"GOWORK":             "off",
+		"GOAUTH":             "off",
+		"GOTELEMETRY":        "off",
+		"GOPROXY":            "off",
+		"GOSUMDB":            "off",
+		"GOVCS":              "*:off",
+		"GOPACKAGESDRIVER":   "off",
+		"GIT_ALLOW_PROTOCOL": "file",
+		"GIT_NO_LAZY_FETCH":  "1",
+	} {
+		if values[key] != value {
+			t.Fatal("child offline tool policy differs")
+		}
 	}
 	for _, name := range []string{"HOME", "TMPDIR"} {
 		st, e := os.Stat(values[name])
@@ -376,6 +394,26 @@ func TestNativeReleaseCLI(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	// The checker now uses the already locked public x/sys module. Build
+	// its actual CLI once from the source module with anonymous, offline,
+	// read-only module resolution; then run the built binary from the same
+	// isolated release fixture cwd as before. Do not build in the fixture's
+	// out-of-module cwd or change the fixture's release scope assertions.
+	binary := filepath.Join(t.TempDir(), "native-release-checker")
+	build := exec.Command(filepath.Join(runtime.GOROOT(), "bin/go"), "build", "-mod=readonly", "-o", binary, script)
+	build.Dir = filepath.Dir(script)
+	for _, key := range []string{"PATH", "HOME", "TMPDIR", "GOTMPDIR", "GOPATH", "GOMODCACHE", "GOCACHE", "GOMAXPROCS", "GOMEMLIMIT"} {
+		if value, ok := os.LookupEnv(key); ok {
+			build.Env = append(build.Env, key+"="+value)
+		}
+	}
+	build.Env = append(build.Env, "GO111MODULE=on", "GOROOT="+runtime.GOROOT(), "GOTOOLCHAIN=local", "GOWORK=off", "GOENV=off", "GOAUTH=off",
+		"GOPROXY=off", "GOSUMDB=off", "GOVCS=*:off", "GOPRIVATE=", "GONOPROXY=", "GONOSUMDB=", "GOTELEMETRY=off",
+		"CGO_ENABLED=0", "GOOS="+runtime.GOOS, "GOARCH="+runtime.GOARCH,
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0")
+	if output, e := build.CombinedOutput(); e != nil {
+		t.Fatalf("build actual native release CLI offline: %v %q", e, output)
+	}
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -389,9 +427,9 @@ func TestNativeReleaseCLI(t *testing.T) {
 		{"native-refusal", args, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command(filepath.Join(runtime.GOROOT(), "bin/go"), append([]string{"run", script}, tc.args...)...)
+			cmd := exec.Command(binary, tc.args...)
 			cmd.Dir = root
-			cmd.Env = append(os.Environ(), "GO111MODULE=off", "GOTOOLCHAIN=local", "GOWORK=off", "GOENV=off", "GOPROXY=off", "GOSUMDB=off", "GOVCS=*:off", "WFCTL_BIN="+opt.tool)
+			cmd.Env = []string{"WFCTL_BIN=" + opt.tool}
 			var out, errout bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &errout
 			e := cmd.Run()
@@ -508,6 +546,13 @@ func TestNativeFailureDiagnostics(t *testing.T) {
 			}
 			if d["schema"] != float64(1) || d["scope"] != "native-hook-diagnostic" || d["primary_phase"] != primary || d["cleanup"] != cleanup || d["joined"] != joined {
 				t.Fatalf("incorrect fixed diagnostic facts: %s", b)
+			}
+			if cleanup == "failed" {
+				if d["cleanup_phase"] != "unclassified" || d["cleanup_reason"] != "other" {
+					t.Fatal("synthetic cleanup failure did not emit closed unclassified phase and reason")
+				}
+			} else if d["cleanup_phase"] != nil || d["cleanup_reason"] != nil {
+				t.Fatal("cleanup facts produced without failure")
 			}
 			if joined {
 				var exited *exec.ExitError
@@ -923,6 +968,9 @@ func TestNativeWorkspaceIdentityMismatchRefusal(t *testing.T) {
 	if e = w.cleanup(); e == nil {
 		t.Fatal("changed native identity was removed")
 	}
+	if phase, reason := nativeCleanupFacts(e); phase != "identity" || reason != "mismatch" {
+		t.Fatal("identity refusal cleanup phase or reason changed")
+	}
 	b, e := os.ReadFile(filepath.Join(w.path, "keep"))
 	if e != nil || string(b) != "replacement fixture" {
 		t.Fatal("cleanup touched replacement fixture")
@@ -959,5 +1007,664 @@ func TestNativeWorkspacePartialInitializationCleanup(t *testing.T) {
 	}
 	if _, e := os.Lstat(owned); !os.IsNotExist(e) {
 		t.Fatal("partial initialization left owned directory")
+	}
+}
+
+func TestNativeCleanupFacts(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, "mismatch"},
+		{syscall.EACCES, "permission-denied"},
+		{syscall.EPERM, "operation-not-permitted"},
+		{syscall.ENOENT, "not-found"},
+		{syscall.ENOTEMPTY, "not-empty"},
+		{syscall.EBUSY, "busy"},
+		{syscall.EXDEV, "cross-device"},
+		{syscall.ELOOP, "symlink-refused"},
+		{syscall.ENOSYS, "unsupported"},
+		{syscall.EIO, "io"},
+		{os.ErrClosed, "closed"},
+		{os.ErrInvalid, "invalid"},
+		{errors.New("inert private text"), "other"},
+	} {
+		if reason := nativeCleanupReason(tc.err); reason != tc.want {
+			t.Errorf("cleanup errno category: got %q, want %q", reason, tc.want)
+		}
+	}
+	raw := &os.PathError{Op: "unlinkat", Path: "/inert-private-path", Err: syscall.EACCES}
+	err := errors.Join(nativeCleanupAt("remove", raw, raw), nativeCleanupAt("close", os.ErrClosed, os.ErrClosed))
+	phase, reason := nativeCleanupFacts(err)
+	if phase != "remove" || reason != "permission-denied" || !errors.Is(err, syscall.EACCES) || !errors.Is(err, os.ErrClosed) {
+		t.Fatal("cleanup classification lost primary phase or original joined error identities")
+	}
+}
+
+// Actual workspace cleanup, with the same finite process join as production.
+// A matched private test parent isolates this from the host /tmp policy.
+func TestNativeCleanupPhaseProducer(t *testing.T) {
+	root, args, opt := nativeFixture(t)
+	parent := nativeOwnedTestParent(t)
+	receiptParent := t.TempDir()
+	if e := os.Chmod(receiptParent, 0700); e != nil {
+		t.Fatal(e)
+	}
+	opt.receipt = filepath.Join(receiptParent, "native.json")
+	if e := os.WriteFile(opt.tool, []byte("#!/bin/sh\nexit 0\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	opt.digest, _ = nativeDigest(opt.tool, 160<<20, true)
+	var owned string
+	opt.workspace = func() (*nativeWorkspace, error) {
+		w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+		if e == nil {
+			owned = w.path
+		}
+		return w, e
+	}
+	opt.run = func(c *exec.Cmd) error {
+		if e := c.Run(); e != nil {
+			return e
+		}
+		return os.Chmod(owned, 0750)
+	}
+	result, e := checkNativeRelease(root, args, opt)
+	if e == nil || result != "" || owned == "" {
+		t.Fatal("changed workspace privacy did not refuse a successful verifier")
+	}
+	if _, e := os.Lstat(owned); !os.IsNotExist(e) {
+		t.Fatal("exact owned workspace not removed")
+	}
+	if _, e := os.Lstat(opt.receipt); !os.IsNotExist(e) {
+		t.Fatal("cleanup failure minted an accepted receipt")
+	}
+	b, e := os.ReadFile(opt.receipt + ".status")
+	if e != nil {
+		t.Fatal(e)
+	}
+	var d nativeFailureDiagnostic
+	if json.Unmarshal(b, &d) != nil || d.PrimaryPhase != "none" || d.VerifierResult != "exited" || !d.Joined || d.Exit == nil || *d.Exit != 0 || d.Cleanup != "failed" || d.CleanupPhase != "privacy" || d.CleanupReason != "mismatch" || bytes.Contains(b, []byte(owned)) {
+		t.Fatal("actual closed cleanup diagnostic missing or leaked path")
+	}
+	t.Logf("NATIVE_CLEANUP_PHASE_FIXTURE:%s", b)
+}
+
+func TestNativeWorkspaceRestrictiveOwnedDirectoryCleanup(t *testing.T) {
+	parent := nativeOwnedTestParent(t)
+	w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	nested := filepath.Join(w.path, "owned-cache")
+	if e = os.Mkdir(nested, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(nested, "owned-file"), []byte("inert residue"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	identity, e := os.Lstat(nested)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// A failed real cleanup must leave only our fixture; restore just this
+	// identity before test parent teardown so the RED case does not leak.
+	t.Cleanup(func() {
+		current, err := os.Lstat(nested)
+		if os.IsNotExist(err) {
+			return
+		}
+		if err != nil || !os.SameFile(identity, current) {
+			t.Error("owned fixture identity changed; restore refused")
+			return
+		}
+		if err = os.Chmod(nested, 0700); err != nil {
+			t.Error("owned fixture restore failed")
+		}
+	})
+	if e = os.Chmod(nested, 0500); e != nil {
+		t.Fatal(e)
+	}
+	if e = w.cleanup(); !errors.Is(e, syscall.EACCES) {
+		t.Fatalf("ordinary cleanup must retain unauthorized restrictive residue: %v", e)
+	}
+	current, e := os.Lstat(nested)
+	if e != nil || !os.SameFile(identity, current) || current.Mode().Perm() != 0500 {
+		t.Fatal("ordinary cleanup changed the unauthorized restrictive directory")
+	}
+}
+
+func TestNativeWorkspaceRepairScope(t *testing.T) {
+	parent := nativeOwnedTestParent(t)
+	w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	sibling := filepath.Join(parent, "sibling")
+	if e = os.Mkdir(sibling, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(sibling, "keep"), []byte("preserve external sibling"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Chmod(sibling, 0500); e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sibling, 0700) })
+	if e = os.Symlink(sibling, filepath.Join(w.path, "link")); e != nil {
+		t.Fatal(e)
+	}
+	nested := filepath.Join(w.path, "cache")
+	if e = os.Mkdir(nested, 0500); e != nil {
+		t.Fatal(e)
+	}
+	if count, e := w.repairRestrictiveDirectories(); e != nil || count != 1 {
+		t.Fatalf("actual owned directory repair missing: %d %v", count, e)
+	}
+	inside, e := os.Lstat(nested)
+	outside, outsideErr := os.Lstat(sibling)
+	if e != nil || outsideErr != nil || inside.Mode().Perm() != 0700 || outside.Mode().Perm() != 0500 {
+		t.Fatal("repair widened wrong permissions or followed symlink")
+	}
+	if count, e := w.repairRestrictiveDirectories(); e != nil || count != 0 {
+		t.Fatal("already writable workspace triggered a repair")
+	}
+	if e = w.cleanup(); e != nil {
+		t.Fatal(e)
+	}
+	b, e := os.ReadFile(filepath.Join(sibling, "keep"))
+	if e != nil || string(b) != "preserve external sibling" {
+		t.Fatal("cleanup touched symlink target")
+	}
+}
+
+func TestNativeWorkspaceRepairBudgetRefusesWithoutMutation(t *testing.T) {
+	parent := nativeOwnedTestParent(t)
+	w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	restrictive := filepath.Join(w.path, "cache")
+	if e = os.Mkdir(restrictive, 0500); e != nil {
+		t.Fatal(e)
+	}
+	path := w.path
+	for range nativeRepairMaxDepth + 1 {
+		path = filepath.Join(path, "d")
+		if e = os.Mkdir(path, 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	count, e := w.repairRestrictiveDirectories()
+	info, statErr := os.Lstat(restrictive)
+	if !errors.Is(e, nativeRepairDepthBudget) || nativeRepairReason(e) != "repair-depth-budget" || count != 0 || statErr != nil || info.Mode().Perm() != 0500 {
+		t.Fatal("failed bounded census changed a directory or lost exact refusal")
+	}
+	if e = os.Chmod(restrictive, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e = w.cleanup(); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestNativeWorkspaceRepairIdentityRefusal(t *testing.T) {
+	parent := nativeOwnedTestParent(t)
+	w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = w.parent.Rename(w.name, w.name+"-retained"); e != nil {
+		t.Fatal(e)
+	}
+	if e = w.parent.Mkdir(w.name, 0700); e != nil {
+		t.Fatal(e)
+	}
+	replacement := filepath.Join(w.path, "cache")
+	if e = os.Mkdir(replacement, 0500); e != nil {
+		t.Fatal(e)
+	}
+	count, e := w.repairRestrictiveDirectories()
+	info, statErr := os.Lstat(replacement)
+	if !errors.Is(e, nativeRepairRootCustody) || nativeRepairReason(e) != "repair-root-custody" || count != 0 || statErr != nil || info.Mode().Perm() != 0500 {
+		t.Fatal("repair touched replacement workspace or lost exact refusal")
+	}
+	if e = w.cleanup(); e == nil {
+		t.Fatal("cleanup removed replacement workspace")
+	}
+}
+
+func TestNativePermissionRepairRequiresJoinedSuccess(t *testing.T) {
+	for _, scenario := range []string{"joined-success", "joined-failure", "unstarted", "partial-init", "postcheck-failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, args, opt := nativeFixture(t)
+			parent := nativeOwnedTestParent(t)
+			receiptParent := t.TempDir()
+			if e := os.Chmod(receiptParent, 0700); e != nil {
+				t.Fatal(e)
+			}
+			opt.receipt = filepath.Join(receiptParent, "native.json")
+			script := "#!/bin/sh\nexit 0\n"
+			if scenario == "joined-failure" {
+				script = "#!/bin/sh\nexit 7\n"
+			}
+			if e := os.WriteFile(opt.tool, []byte(script), 0700); e != nil {
+				t.Fatal(e)
+			}
+			opt.digest, _ = nativeDigest(opt.tool, 160<<20, true)
+			var owned, restricted string
+			var identity os.FileInfo
+			opt.workspace = func() (*nativeWorkspace, error) {
+				w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+				if e != nil {
+					return w, e
+				}
+				owned = w.path
+				restricted = filepath.Join(owned, "owned-cache")
+				if e = os.Mkdir(restricted, 0700); e != nil {
+					return nil, errors.Join(e, w.cleanup())
+				}
+				if e = os.WriteFile(filepath.Join(restricted, "owned-file"), []byte("inert residue"), 0600); e != nil {
+					return nil, errors.Join(e, w.cleanup())
+				}
+				identity, e = os.Lstat(restricted)
+				if e != nil {
+					return nil, errors.Join(e, w.cleanup())
+				}
+				t.Cleanup(func() {
+					current, err := os.Lstat(restricted)
+					if os.IsNotExist(err) {
+						return
+					}
+					if err != nil || !os.SameFile(identity, current) {
+						t.Error("owned fixture identity changed; restore refused")
+						return
+					}
+					if err = os.Chmod(restricted, 0700); err != nil {
+						t.Error("owned fixture restore failed")
+					}
+				})
+				if e = os.Chmod(restricted, 0500); e != nil {
+					return nil, errors.Join(e, w.cleanup())
+				}
+				if scenario == "partial-init" {
+					if e = os.Mkdir(filepath.Join(owned, "h"), 0700); e != nil {
+						return nil, errors.Join(e, w.cleanup())
+					}
+				}
+				return w, nil
+			}
+			calls := 0
+			opt.run = func(c *exec.Cmd) error {
+				calls++
+				if scenario == "unstarted" {
+					return nil
+				}
+				e := c.Run()
+				if e == nil && scenario == "postcheck-failure" {
+					e = os.WriteFile(filepath.Join(root, "dist/plugin"), []byte("inert changed artifact"), 0700)
+				}
+				return e
+			}
+			result, e := checkNativeRelease(root, args, opt)
+			if scenario == "joined-success" {
+				if e != nil || result == "" || calls != 1 {
+					t.Fatalf("verified joined permission recovery refused: %v", e)
+				}
+				if _, e := os.Lstat(owned); !os.IsNotExist(e) {
+					t.Fatal("exact owned workspace survived successful recovery")
+				}
+				if _, e := os.Stat(opt.receipt); e != nil {
+					t.Fatal("verified joined cleanup did not produce receipt")
+				}
+				return
+			}
+			if !errors.Is(e, syscall.EACCES) || result != "" {
+				t.Fatalf("unproved successful verifier cleanup did not refuse: %v", e)
+			}
+			if scenario == "partial-init" && calls != 0 {
+				t.Fatal("partial initialization invoked verifier")
+			}
+			current, statErr := os.Lstat(restricted)
+			if statErr != nil || !os.SameFile(identity, current) || current.Mode().Perm() != 0500 {
+				t.Fatal("unproved successful verifier changed restrictive directory")
+			}
+			if _, e := os.Lstat(opt.receipt); !os.IsNotExist(e) {
+				t.Fatal("unproved successful verifier minted receipt")
+			}
+			b, e := os.ReadFile(opt.receipt + ".status")
+			if e != nil {
+				t.Fatal(e)
+			}
+			var d nativeFailureDiagnostic
+			if json.Unmarshal(b, &d) != nil || d.CleanupPhase != "remove" || d.CleanupReason != "permission-denied" ||
+				d.Joined != (scenario == "joined-failure" || scenario == "postcheck-failure") {
+				t.Fatal("unauthorized repair diagnostic lost actual refusal")
+			}
+		})
+	}
+}
+
+// Use exact semantic error identities, never parse error text. The wrapped
+// filesystem errors remain available to local callers and the wire stays closed.
+func TestNativeRepairSemanticReasons(t *testing.T) {
+	for _, tc := range []struct {
+		err  nativeRepairRefusal
+		want string
+	}{
+		{nativeRepairPathPlatform, "repair-path-platform"},
+		{nativeRepairRootCustody, "repair-root-custody"},
+		{nativeRepairRootIdentity, "repair-root-identity"},
+		{nativeRepairDepthBudget, "repair-depth-budget"},
+		{nativeRepairEntryBudget, "repair-entry-budget"},
+		{nativeRepairChildName, "repair-child-name"},
+		{nativeRepairForeignChild, "repair-foreign-child"},
+		{nativeRepairDirectoryBudget, "repair-directory-budget"},
+		{nativeRepairDirectoryMode, "repair-directory-mode"},
+		{nativeRepairChildIdentity, "repair-child-identity"},
+		{nativeRepairChangeBudget, "repair-change-budget"},
+		{nativeRepairCandidateIdentity, "repair-candidate-identity"},
+		{nativeRepairCandidatePreChmod, "repair-candidate-pre-chmod"},
+		{nativeRepairReadback, "repair-permission-readback"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			cause := errors.Join(tc.err, &os.PathError{Op: "inert", Path: "/inert-private-path", Err: syscall.EACCES})
+			phase, reason := nativeCleanupFacts(nativeCleanupAt("repair", cause, cause))
+			if phase != "repair" || reason != tc.want || !errors.Is(cause, tc.err) || !errors.Is(cause, syscall.EACCES) || strings.Contains(reason, "private") {
+				t.Fatal("exact repair reason or local error identity lost")
+			}
+			if phase, reason = nativeCleanupFacts(nativeCleanupAt("remove", tc.err, tc.err)); phase != "remove" || reason != "other" {
+				t.Fatal("repair-only semantic reason leaked into another phase")
+			}
+		})
+	}
+	if nativeRepairReason(errors.New("native recovery root custody refused")) != "other" || nativeRepairReason(syscall.EXDEV) != "cross-device" || nativeRepairReason(nativeRepairRefusal(255)) != "other" {
+		t.Fatal("untyped, unknown, or errno repair classification changed")
+	}
+}
+
+// Real non-root owned directory with inaccessible search permissions. The
+// verifier is actually joined with exit 0; no receipt is minted on refusal.
+func TestNativeRepairModeDiagnosticProducer(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Fatal("repair permission fixture requires non-root execution")
+	}
+	root, args, opt := nativeFixture(t)
+	parent := nativeOwnedTestParent(t)
+	receiptParent := t.TempDir()
+	if e := os.Chmod(receiptParent, 0700); e != nil {
+		t.Fatal(e)
+	}
+	opt.receipt = filepath.Join(receiptParent, "native.json")
+	if e := os.WriteFile(opt.tool, []byte("#!/bin/sh\nexit 0\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	opt.digest, _ = nativeDigest(opt.tool, 160<<20, true)
+	var restricted string
+	var identity os.FileInfo
+	opt.workspace = func() (*nativeWorkspace, error) {
+		w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+		if e != nil {
+			return nil, e
+		}
+		restricted = filepath.Join(w.path, "owned-cache")
+		if e = os.Mkdir(restricted, 0700); e != nil {
+			return nil, errors.Join(e, w.cleanup())
+		}
+		if e = os.WriteFile(filepath.Join(restricted, "owned-file"), []byte("inert residue"), 0600); e != nil {
+			return nil, errors.Join(e, w.cleanup())
+		}
+		identity, e = os.Lstat(restricted)
+		if e != nil {
+			return nil, errors.Join(e, w.cleanup())
+		}
+		t.Cleanup(func() {
+			current, e := os.Lstat(restricted)
+			if os.IsNotExist(e) {
+				return
+			}
+			if e != nil || !os.SameFile(identity, current) {
+				t.Error("owned fixture identity changed; restore refused")
+				return
+			}
+			if e = os.Chmod(restricted, 0700); e != nil {
+				t.Error("owned fixture restore failed")
+			}
+		})
+		if e = os.Chmod(restricted, 0400); e != nil {
+			return nil, errors.Join(e, w.cleanup())
+		}
+		return w, nil
+	}
+	opt.run = func(cmd *exec.Cmd) error {
+		nativeEnvironment(t, cmd, root)
+		return cmd.Run()
+	}
+	result, e := checkNativeRelease(root, args, opt)
+	if result != "" || !errors.Is(e, syscall.EACCES) {
+		t.Fatal("inaccessible owned directory did not retain the exact refusal")
+	}
+	current, statErr := os.Lstat(restricted)
+	if statErr != nil || !os.SameFile(identity, current) || current.Mode().Perm() != 0400 {
+		t.Fatal("refused repair changed the directory")
+	}
+	if _, e = os.Lstat(opt.receipt); !os.IsNotExist(e) {
+		t.Fatal("refused repair minted a success receipt")
+	}
+	b, e := os.ReadFile(opt.receipt + ".status")
+	if e != nil {
+		t.Fatal(e)
+	}
+	var d nativeFailureDiagnostic
+	if json.Unmarshal(b, &d) != nil || d.PrimaryPhase != "none" || d.VerifierResult != "exited" || !d.Joined || d.Exit == nil || *d.Exit != 0 || d.Cleanup != "failed" || d.CleanupPhase != "repair" || d.CleanupReason != "repair-directory-mode" || bytes.Contains(b, []byte(restricted)) {
+		t.Fatal("actual semantic refusal did not produce a closed diagnostic")
+	}
+	t.Logf("NATIVE_REPAIR_REASON_FIXTURE:%s", bytes.TrimSpace(b))
+}
+
+// All repair candidates count against the existing complete directory census.
+// The private HOME is an actual descendant created by the checker, then the
+// joined verifier makes it restrictive too. The root itself is never a candidate.
+func TestNativePermissionRepairCompleteDirectoryBound(t *testing.T) {
+	// Ambient settings cannot weaken the verifier's fixed offline policy or
+	// redirect its isolated HOME/TMPDIR to inherited caches or credentials.
+	for _, key := range []string{"GOTOOLCHAIN", "GOENV", "GOWORK", "GOAUTH", "GOTELEMETRY", "GOPROXY", "GOSUMDB", "GOVCS", "GOPACKAGESDRIVER", "GIT_ALLOW_PROTOCOL", "GIT_NO_LAZY_FETCH", "GOPATH", "GOMODCACHE", "GOCACHE", "GOFLAGS", "GITHUB_TOKEN"} {
+		t.Setenv(key, "inert-ambient-marker")
+	}
+	if os.Geteuid() == 0 {
+		t.Fatal("repair permission fixture requires non-root execution")
+	}
+	for _, total := range []int{65, 255, 256} {
+		t.Run(fmt.Sprintf("descendants-%d", total), func(t *testing.T) {
+			root, args, opt := nativeFixture(t)
+			parent := nativeOwnedTestParent(t)
+			receiptParent := t.TempDir()
+			if e := os.Chmod(receiptParent, 0700); e != nil {
+				t.Fatal(e)
+			}
+			opt.receipt = filepath.Join(receiptParent, "native.json")
+			script := "#!/bin/sh\nprintf 'owned fixture' > \"$HOME/owned-file\" || exit 1\nchmod 0500 \"$HOME\" || exit 1\nexit 0\n"
+			if e := os.WriteFile(opt.tool, []byte(script), 0700); e != nil {
+				t.Fatal(e)
+			}
+			opt.digest, _ = nativeDigest(opt.tool, 160<<20, true)
+			var owned string
+			type fixtureDirectory struct {
+				path     string
+				identity os.FileInfo
+			}
+			var candidates []fixtureDirectory
+			record := func(path string) error {
+				info, e := os.Lstat(path)
+				if e != nil || !info.IsDir() {
+					return errors.New("owned fixture directory unavailable")
+				}
+				candidates = append(candidates, fixtureDirectory{path: path, identity: info})
+				t.Cleanup(func() {
+					current, e := os.Lstat(path)
+					if os.IsNotExist(e) {
+						return
+					}
+					if e != nil || !os.SameFile(info, current) {
+						t.Error("owned fixture identity changed; restore refused")
+						return
+					}
+					if e = os.Chmod(path, 0700); e != nil {
+						t.Error("owned fixture restore failed")
+					}
+				})
+				return nil
+			}
+			opt.workspace = func() (*nativeWorkspace, error) {
+				w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+				if e != nil {
+					return nil, e
+				}
+				owned = w.path
+				// The separately created HOME is the final eligible descendant.
+				for i := 0; i < total-1; i++ {
+					path := filepath.Join(owned, fmt.Sprintf("owned-%03d", i))
+					if e = os.Mkdir(path, 0700); e != nil {
+						return nil, errors.Join(e, w.cleanup())
+					}
+					if e = record(path); e != nil {
+						return nil, errors.Join(e, w.cleanup())
+					}
+					if e = os.WriteFile(filepath.Join(path, "owned-file"), []byte("owned fixture"), 0600); e != nil {
+						return nil, errors.Join(e, w.cleanup())
+					}
+					if e = os.Chmod(path, 0500); e != nil {
+						return nil, errors.Join(e, w.cleanup())
+					}
+				}
+				return w, nil
+			}
+			opt.run = func(cmd *exec.Cmd) error {
+				nativeEnvironment(t, cmd, root)
+				if e := record(filepath.Join(owned, "h")); e != nil {
+					return e
+				}
+				return cmd.Run()
+			}
+			result, e := checkNativeRelease(root, args, opt)
+			if len(candidates) != total {
+				t.Fatal("actual descendant census fixture was not created")
+			}
+			if total <= 255 {
+				if e != nil {
+					phase, reason := nativeCleanupFacts(e)
+					t.Fatalf("bounded complete directory repair refused: %s/%s", phase, reason)
+				}
+				if result == "" {
+					t.Fatal("bounded complete directory repair returned no success")
+				}
+				if _, e = os.Lstat(owned); !os.IsNotExist(e) {
+					t.Fatal("owned workspace remains after successful repair")
+				}
+				if _, e = os.Stat(opt.receipt); e != nil {
+					t.Fatal("successful cleanup did not produce native receipt")
+				}
+				if _, e = os.Lstat(opt.receipt + ".status"); !os.IsNotExist(e) {
+					t.Fatal("successful cleanup emitted a refusal diagnostic")
+				}
+				return
+			}
+			if result != "" || !errors.Is(e, syscall.EACCES) || !errors.Is(e, nativeRepairDirectoryBudget) {
+				phase, reason := nativeCleanupFacts(e)
+				t.Fatalf("over-budget directory census did not refuse: %s/%s", phase, reason)
+			}
+			for _, candidate := range candidates {
+				current, statErr := os.Lstat(candidate.path)
+				if statErr != nil || !os.SameFile(candidate.identity, current) || current.Mode().Perm() != 0500 {
+					t.Fatal("over-budget census changed an owned directory")
+				}
+			}
+			if _, e = os.Lstat(opt.receipt); !os.IsNotExist(e) {
+				t.Fatal("over-budget repair minted success receipt")
+			}
+			b, e := os.ReadFile(opt.receipt + ".status")
+			if e != nil {
+				t.Fatal(e)
+			}
+			var d nativeFailureDiagnostic
+			if json.Unmarshal(b, &d) != nil || d.PrimaryPhase != "none" || d.VerifierResult != "exited" || !d.Joined || d.Exit == nil || *d.Exit != 0 || d.Cleanup != "failed" || d.CleanupPhase != "repair" || d.CleanupReason != "repair-directory-budget" || bytes.Contains(b, []byte(owned)) {
+				t.Fatal("over-budget repair diagnostic differs from actual refusal")
+			}
+			want := nativeRepairCensus{Directories: 256, Candidates: 255, OtherHome: 1, OtherTemp: 255}
+			if d.RepairCensus == nil || *d.RepairCensus != want || bytes.Contains(b, []byte("inert-ambient-marker")) {
+				t.Fatal("actual bounded census did not emit exact closed counts")
+			}
+			t.Logf("NATIVE_REPAIR_CENSUS_FIXTURE:%s", bytes.TrimSpace(b))
+		})
+	}
+}
+
+// Exercise the real existing census with known lexical classes, an unknown
+// private name, and exactly one over-budget descendant. No extra traversal.
+func TestNativeRepairCensusClasses(t *testing.T) {
+	parent := nativeOwnedTestParent(t)
+	w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() {
+		if e := w.cleanup(); e != nil {
+			t.Error("owned fixture cleanup failed")
+		}
+	})
+	paths := []string{
+		"h", "h/go", "h/go/pkg", "h/go/pkg/mod",
+		"h/go/pkg/mod/example@v1", "h/go/pkg/mod/golang.org",
+		"h/go/pkg/mod/golang.org/toolchain@fixture", "h/go/pkg/mod/golang.org/toolchain@fixture/src",
+		"h/.cache", "h/.cache/go-build", "h/.cache/go-build/a",
+		"h/.cache/wfctl", "h/.cache/wfctl/cache", "h/inert-private-name",
+	}
+	for _, rel := range paths {
+		if e = os.Mkdir(filepath.Join(w.path, rel), 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for i := 0; i < 256-len(paths); i++ {
+		if e = os.Mkdir(filepath.Join(w.path, fmt.Sprintf("inert-private-%03d", i)), 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	restricted := filepath.Join(w.path, "h", "inert-private-name")
+	if e = os.WriteFile(filepath.Join(restricted, "owned-file"), []byte("fixture"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	identity, e := os.Lstat(restricted)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() {
+		current, e := os.Lstat(restricted)
+		if e != nil || !os.SameFile(identity, current) {
+			t.Error("owned fixture identity changed; restore refused")
+			return
+		}
+		if e = os.Chmod(restricted, 0700); e != nil {
+			t.Error("owned fixture restore failed")
+		}
+	})
+	if e = os.Chmod(restricted, 0500); e != nil {
+		t.Fatal(e)
+	}
+	count, e := w.repairRestrictiveDirectories()
+	var refusal *nativeRepairCensusFailure
+	if count != 0 || !errors.Is(e, nativeRepairDirectoryBudget) || !errors.As(e, &refusal) {
+		t.Fatal("actual bounded census did not refuse before change")
+	}
+	want := nativeRepairCensus{Directories: 256, Candidates: refusal.census.Candidates, GoModules: 3, GoToolchains: 2, GoBuildCache: 2, WfctlCache: 2, OtherHome: 5, OtherTemp: 242}
+	if refusal.census != want || want.Candidates < 0 || want.Candidates > 1 {
+		t.Fatal("actual lexical path class counts differ")
+	}
+	wire, e := json.Marshal(refusal.census)
+	if e != nil || bytes.Contains(wire, []byte("inert-private")) || bytes.Contains(wire, []byte(w.path)) {
+		t.Fatal("census disclosed a raw path")
+	}
+	current, e := os.Lstat(restricted)
+	if e != nil || !os.SameFile(identity, current) || current.Mode().Perm() != 0500 {
+		t.Fatal("over-budget census changed an owned directory")
 	}
 }

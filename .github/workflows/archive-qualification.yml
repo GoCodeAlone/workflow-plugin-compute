@@ -45,14 +45,14 @@ jobs:
           done
           # Update these anchors together only after reviewing the affected bytes.
           sha256sum --check --strict <<'INPUTS'
-          662dee5486b19ddff5d0df5a985889f28cfa7928cf0b016ed7455327ba029a19  .goreleaser.yaml
+          f70a48c7eee8517c21f236abb43d7f0ecd40cfee8ff3f0002dc762e58772f00a  .goreleaser.yaml
           68afa214265e8668c77bdd63db95f60e987d7f7cd82bb3df7d82a25618d4e732  scripts/check-build-toolchain.go
-          de865e63ef12058b46d3e1bba849c80213ef2219bcd827b4b8fbdd6b7d363078  go.mod
-          97f7baac3309f1b0889b30516fe3dcb581c0ba099130f7904e51d11963f534c4  go.sum
+          74d3bbe25fed6b60da15487fdcf4845eb303095e967f78ab34ab0ab435be234b  go.mod
+          64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
           4bab12314beb126e5733dcb147d54b2b11d90eba81aa1ccea4c2463f2e943fd3  scripts/check-release-archives.go
-          134f3fc27bfb7ee6ce27a2e5c4336c7b373216d6b9889fcfb5cc8482c1c67a30  scripts/check-release-archives_test.go
-          83c9c3f02e603e3ef0a9b3318a8be43d9e09483b943137e8169ca12551e3476f  scripts/check-native-release.go
-          a942283a5cd2fad447507261aecfefe45fe9c7e97c75284e0664d18ba5edf472  scripts/check-native-release_test.go
+          15273f58d0def15a4e1f3f67c5eeaa774c73a737e45d2fa9e34ad0e551991b49  scripts/check-release-archives_test.go
+          61327410997b308a37986dbed8d199b63051f14efd2e4edb4b6b6a42eb3422c5  scripts/check-native-release.go
+          f1417c589e51bc27183b32aca01726815097eaf1368580c9358f0ba43288b9ba  scripts/check-native-release_test.go
           INPUTS
           test "$(go version)" = 'go version go1.27.4 linux/amd64'
           ENGINE_BIN="$(command -v goreleaser)"
@@ -70,42 +70,39 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/archive-qualification.XXXXXXXX")"
           mkdir "$root/module-cache" "$root/build-cache" "$root/gopath" "$root/acquire-tmp"
           printf 'root=%s\n' "$root" >> "$GITHUB_OUTPUT"
-      - name: Acquire pinned dependencies
+      - name: Acquire pinned public dependencies without credentials
         env:
-          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}
           OWNED_ROOT: ${{ steps.scratch.outputs.root }}
         shell: bash --noprofile --norc -euo pipefail {0}
         run: |
           umask 077
-          auth="$(mktemp -d "$OWNED_ROOT/auth.XXXXXXXX")"
-          trap 'rm -f -- "$auth/.gitconfig" "$OWNED_ROOT/acquire.stdout" "$OWNED_ROOT/acquire.stderr"' EXIT
-          git config --file "$auth/.gitconfig" url."https://x-access-token:${RELEASES_TOKEN}@github.com/GoCodeAlone/".insteadOf "https://github.com/GoCodeAlone/"
+          home="$(mktemp -d "$OWNED_ROOT/acquire-home.XXXXXXXX")"
+          trap 'rm -f -- "$OWNED_ROOT/acquire.stdout" "$OWNED_ROOT/acquire.stderr"' EXIT
           go_bin="$(command -v go)"
           read_deps() {
-            env -i PATH="$(dirname "$go_bin"):/usr/bin:/bin" HOME="$auth" TMPDIR="$OWNED_ROOT/acquire-tmp" \
-              GOTOOLCHAIN=local GOENV=off GOWORK=off GOPACKAGESDRIVER=off CGO_ENABLED=0 \
+            env -i PATH="$(dirname "$go_bin"):/usr/bin:/bin" HOME="$home" TMPDIR="$OWNED_ROOT/acquire-tmp" \
+              GOTOOLCHAIN=local GOENV=off GOWORK=off GOAUTH=off GOPACKAGESDRIVER=off CGO_ENABLED=0 \
               GOFLAGS='-p=1 -mod=readonly' GOTELEMETRY=off GOMAXPROCS=2 GOMEMLIMIT=768MiB \
               GOPATH="$OWNED_ROOT/gopath" GOMODCACHE="$OWNED_ROOT/module-cache" GOCACHE="$OWNED_ROOT/build-cache" \
-              GOPRIVATE='github.com/GoCodeAlone/*' GONOPROXY='github.com/GoCodeAlone/*' GONOSUMDB='github.com/GoCodeAlone/*' \
-              GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org \
-              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$auth/.gitconfig" GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https \
+              GOPRIVATE= GONOPROXY= GONOSUMDB= GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOVCS='*:off' \
+              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
               "$go_bin" "$@"
           }
-          # Only pinned tool metadata/resolution: no project programs execute here.
-          status=0
-          read_deps mod tidy -diff > "$OWNED_ROOT/acquire.stdout" 2> "$OWNED_ROOT/acquire.stderr" || status="$?"
-          if [ "$status" -ne 0 ]; then
-            echo "::error::pinned dependency tidy failed (exit $status); stopped without fallback; acquisition output withheld"
-            exit "$status"
-          fi
-          status=0
-          read_deps list -deps -test ./... > "$OWNED_ROOT/acquire.stdout" 2> "$OWNED_ROOT/acquire.stderr" || status="$?"
-          if [ "$status" -ne 0 ]; then
-            echo "::error::pinned dependency closure failed (exit $status); stopped without fallback; acquisition output withheld"
-            exit "$status"
-          fi
-          rm -f -- "$auth/.gitconfig"
-          test ! -e "$auth/.gitconfig"
+          # Resolve the exact public closure; no origin fallback or project execution.
+          for check in tidy modules packages; do
+            status=0
+            case "$check" in
+              tidy) read_deps mod tidy -diff ;;
+              modules) read_deps list -m -json all ;;
+              packages) read_deps list -deps -test ./... ;;
+            esac > "$OWNED_ROOT/acquire.stdout" 2> "$OWNED_ROOT/acquire.stderr" || status="$?"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::public dependency $check failed (exit $status); stopped without fallback; acquisition output withheld"
+              exit "$status"
+            fi
+          done
+          rm -f -- "$OWNED_ROOT/acquire.stdout" "$OWNED_ROOT/acquire.stderr"
+          printf 'verified\n' > "$OWNED_ROOT/public-closure-verified"
           test "$(du -sk "$OWNED_ROOT" | cut -f1)" -lt 4194304
       - name: Qualify archives without credentials
         env:
@@ -114,16 +111,17 @@ jobs:
           ENGINE_BIN: ${{ steps.scratch.outputs.engine_bin }}
         shell: bash --noprofile --norc -euo pipefail {0}
         run: |
+          test -f "$OWNED_ROOT/public-closure-verified"
           # Actual archives remain on the disposable runner. No upload step.
           sha256sum --check --strict <<'INPUTS'
-          662dee5486b19ddff5d0df5a985889f28cfa7928cf0b016ed7455327ba029a19  .goreleaser.yaml
+          f70a48c7eee8517c21f236abb43d7f0ecd40cfee8ff3f0002dc762e58772f00a  .goreleaser.yaml
           68afa214265e8668c77bdd63db95f60e987d7f7cd82bb3df7d82a25618d4e732  scripts/check-build-toolchain.go
-          de865e63ef12058b46d3e1bba849c80213ef2219bcd827b4b8fbdd6b7d363078  go.mod
-          97f7baac3309f1b0889b30516fe3dcb581c0ba099130f7904e51d11963f534c4  go.sum
+          74d3bbe25fed6b60da15487fdcf4845eb303095e967f78ab34ab0ab435be234b  go.mod
+          64fd3a6825fce6aa7312cbb840ccd6de342d49c8467fe59dbfe8b0e6547c4d77  go.sum
           4bab12314beb126e5733dcb147d54b2b11d90eba81aa1ccea4c2463f2e943fd3  scripts/check-release-archives.go
-          134f3fc27bfb7ee6ce27a2e5c4336c7b373216d6b9889fcfb5cc8482c1c67a30  scripts/check-release-archives_test.go
-          83c9c3f02e603e3ef0a9b3318a8be43d9e09483b943137e8169ca12551e3476f  scripts/check-native-release.go
-          a942283a5cd2fad447507261aecfefe45fe9c7e97c75284e0664d18ba5edf472  scripts/check-native-release_test.go
+          15273f58d0def15a4e1f3f67c5eeaa774c73a737e45d2fa9e34ad0e551991b49  scripts/check-release-archives_test.go
+          61327410997b308a37986dbed8d199b63051f14efd2e4edb4b6b6a42eb3422c5  scripts/check-native-release.go
+          f1417c589e51bc27183b32aca01726815097eaf1368580c9358f0ba43288b9ba  scripts/check-native-release_test.go
           INPUTS
           home="$(mktemp -d "$OWNED_ROOT/package-home.XXXXXXXX")"
           tmp="$(mktemp -d "$OWNED_ROOT/package-tmp.XXXXXXXX")"
