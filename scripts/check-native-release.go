@@ -746,7 +746,10 @@ const (
 	nativeRepairMaxDepth   = 24
 	nativeRepairMaxEntries = 8192
 	nativeRepairMaxDirs    = 256
-	nativeRepairMaxChanges = 64
+	// The workspace root consumes one directory census slot and is never
+	// a repair candidate. Every remaining slot may be a verified descendant.
+	// Keep the independent change cap derived from the complete tree bound.
+	nativeRepairMaxChanges = nativeRepairMaxDirs - 1
 )
 
 func nativeRepairOpen(parent *os.File, rel string, flags int) (*os.File, error) {

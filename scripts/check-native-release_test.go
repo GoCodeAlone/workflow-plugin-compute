@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -1442,4 +1443,131 @@ func TestNativeRepairModeDiagnosticProducer(t *testing.T) {
 		t.Fatal("actual semantic refusal did not produce a closed diagnostic")
 	}
 	t.Logf("NATIVE_REPAIR_REASON_FIXTURE:%s", bytes.TrimSpace(b))
+}
+
+// All repair candidates count against the existing complete directory census.
+// The private HOME is an actual descendant created by the checker, then the
+// joined verifier makes it restrictive too. The root itself is never a candidate.
+func TestNativePermissionRepairCompleteDirectoryBound(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Fatal("repair permission fixture requires non-root execution")
+	}
+	for _, total := range []int{65, 255, 256} {
+		t.Run(fmt.Sprintf("descendants-%d", total), func(t *testing.T) {
+			root, args, opt := nativeFixture(t)
+			parent := nativeOwnedTestParent(t)
+			receiptParent := t.TempDir()
+			if e := os.Chmod(receiptParent, 0700); e != nil {
+				t.Fatal(e)
+			}
+			opt.receipt = filepath.Join(receiptParent, "native.json")
+			script := "#!/bin/sh\nprintf 'owned fixture' > \"$HOME/owned-file\" || exit 1\nchmod 0500 \"$HOME\" || exit 1\nexit 0\n"
+			if e := os.WriteFile(opt.tool, []byte(script), 0700); e != nil {
+				t.Fatal(e)
+			}
+			opt.digest, _ = nativeDigest(opt.tool, 160<<20, true)
+			var owned string
+			type fixtureDirectory struct {
+				path     string
+				identity os.FileInfo
+			}
+			var candidates []fixtureDirectory
+			record := func(path string) error {
+				info, e := os.Lstat(path)
+				if e != nil || !info.IsDir() {
+					return errors.New("owned fixture directory unavailable")
+				}
+				candidates = append(candidates, fixtureDirectory{path: path, identity: info})
+				t.Cleanup(func() {
+					current, e := os.Lstat(path)
+					if os.IsNotExist(e) {
+						return
+					}
+					if e != nil || !os.SameFile(info, current) {
+						t.Error("owned fixture identity changed; restore refused")
+						return
+					}
+					if e = os.Chmod(path, 0700); e != nil {
+						t.Error("owned fixture restore failed")
+					}
+				})
+				return nil
+			}
+			opt.workspace = func() (*nativeWorkspace, error) {
+				w, e := newNativeWorkspaceAt(parent, bytes.NewReader(make([]byte, 16)))
+				if e != nil {
+					return nil, e
+				}
+				owned = w.path
+				// The separately created HOME is the final eligible descendant.
+				for i := 0; i < total-1; i++ {
+					path := filepath.Join(owned, fmt.Sprintf("owned-%03d", i))
+					if e = os.Mkdir(path, 0700); e != nil {
+						return nil, errors.Join(e, w.cleanup())
+					}
+					if e = record(path); e != nil {
+						return nil, errors.Join(e, w.cleanup())
+					}
+					if e = os.WriteFile(filepath.Join(path, "owned-file"), []byte("owned fixture"), 0600); e != nil {
+						return nil, errors.Join(e, w.cleanup())
+					}
+					if e = os.Chmod(path, 0500); e != nil {
+						return nil, errors.Join(e, w.cleanup())
+					}
+				}
+				return w, nil
+			}
+			opt.run = func(cmd *exec.Cmd) error {
+				nativeEnvironment(t, cmd, root)
+				if e := record(filepath.Join(owned, "h")); e != nil {
+					return e
+				}
+				return cmd.Run()
+			}
+			result, e := checkNativeRelease(root, args, opt)
+			if len(candidates) != total {
+				t.Fatal("actual descendant census fixture was not created")
+			}
+			if total <= 255 {
+				if e != nil {
+					phase, reason := nativeCleanupFacts(e)
+					t.Fatalf("bounded complete directory repair refused: %s/%s", phase, reason)
+				}
+				if result == "" {
+					t.Fatal("bounded complete directory repair returned no success")
+				}
+				if _, e = os.Lstat(owned); !os.IsNotExist(e) {
+					t.Fatal("owned workspace remains after successful repair")
+				}
+				if _, e = os.Stat(opt.receipt); e != nil {
+					t.Fatal("successful cleanup did not produce native receipt")
+				}
+				if _, e = os.Lstat(opt.receipt + ".status"); !os.IsNotExist(e) {
+					t.Fatal("successful cleanup emitted a refusal diagnostic")
+				}
+				return
+			}
+			if result != "" || !errors.Is(e, syscall.EACCES) || !errors.Is(e, nativeRepairDirectoryBudget) {
+				phase, reason := nativeCleanupFacts(e)
+				t.Fatalf("over-budget directory census did not refuse: %s/%s", phase, reason)
+			}
+			for _, candidate := range candidates {
+				current, statErr := os.Lstat(candidate.path)
+				if statErr != nil || !os.SameFile(candidate.identity, current) || current.Mode().Perm() != 0500 {
+					t.Fatal("over-budget census changed an owned directory")
+				}
+			}
+			if _, e = os.Lstat(opt.receipt); !os.IsNotExist(e) {
+				t.Fatal("over-budget repair minted success receipt")
+			}
+			b, e := os.ReadFile(opt.receipt + ".status")
+			if e != nil {
+				t.Fatal(e)
+			}
+			var d nativeFailureDiagnostic
+			if json.Unmarshal(b, &d) != nil || d.PrimaryPhase != "none" || d.VerifierResult != "exited" || !d.Joined || d.Exit == nil || *d.Exit != 0 || d.Cleanup != "failed" || d.CleanupPhase != "repair" || d.CleanupReason != "repair-directory-budget" || bytes.Contains(b, []byte(owned)) {
+				t.Fatal("over-budget repair diagnostic differs from actual refusal")
+			}
+		})
+	}
 }
