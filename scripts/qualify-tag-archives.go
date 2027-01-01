@@ -403,7 +403,7 @@ func (q tagQualification) execute(out io.Writer) error {
 		return errors.New("Go tool unavailable")
 	}
 	b, e := q.run(q.source, q.environment(false), []string{q.goBin, "version"})
-	if e != nil || string(b) != "go version go1.27.4 linux/amd64\n" {
+	if e != nil || string(b) != "go version go1.27.5 linux/amd64\n" {
 		return errors.New("unexpected Go toolchain")
 	}
 	b, e = q.run(q.source, q.environment(false), tagGit(q.source, "rev-parse", "HEAD", "HEAD^{tree}"))
@@ -467,8 +467,8 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || runtime.Version() != "go1.27.4" || os.Getenv("GOTOOLCHAIN") != "local" {
-		fmt.Fprintln(os.Stderr, "tag qualification: requires local Go1.27.4 linux/amd64")
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || runtime.Version() != "go1.27.5" || os.Getenv("GOTOOLCHAIN") != "local" {
+		fmt.Fprintln(os.Stderr, "tag qualification: requires local Go1.27.5 linux/amd64")
 		os.Exit(1)
 	}
 	a := os.Args[1:]

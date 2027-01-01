@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	buildCompiler = "go1.27.4"
+	buildCompiler = "go1.27.5"
 	pluginModule  = "github.com/GoCodeAlone/workflow-plugin-compute"
 	pluginMain    = pluginModule + "/cmd/workflow-plugin-compute"
 )
